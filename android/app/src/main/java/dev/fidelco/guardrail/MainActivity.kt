@@ -1,66 +1,99 @@
 package dev.fidelco.guardrail
 
 import android.Manifest
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.app.TimePickerDialog
-import android.content.Context
+import android.app.admin.DevicePolicyManager
+import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.drawable.Drawable
-import android.net.VpnService
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
-import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityManager
-import android.widget.ImageView
 import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.NumberPicker
-import android.app.NotificationManager
 import android.widget.ProgressBar
-import android.widget.SearchView
 import android.widget.ScrollView
+import android.widget.SearchView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import dev.fidelco.guardrail.core.FocusPolicyEngine
+import dev.fidelco.guardrail.core.FocusPreset
+import dev.fidelco.guardrail.core.TextAlignMode
+import dev.fidelco.guardrail.core.TextSizeMode
+import dev.fidelco.guardrail.core.TimeWindow
 import java.time.LocalTime
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
-    private val prefs by lazy { getSharedPreferences("guardrail", MODE_PRIVATE) }
+    private val prefs by lazy { getSharedPreferences(Blocked.PREFS_NAME, MODE_PRIVATE) }
     private val ui by lazy { Ui(this) }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor()
 
     private lateinit var focusDot: View
     private lateinit var focusState: TextView
     private lateinit var focusMeta: TextView
+    private lateinit var launcherCell: Cell
     private lateinit var gateCell: Cell
     private lateinit var vpnCell: Cell
     private lateinit var ownerCell: Cell
+
+    private lateinit var launcherStatusSub: TextView
     private lateinit var dnsSwitch: Switch
+    private lateinit var dnsScheduleSwitch: Switch
     private var updatingDnsSwitch = false
-    private lateinit var noticeCard: LinearLayout
+
+    private lateinit var noticeContainer: LinearLayout
     private lateinit var strictSwitch: Switch
-    private lateinit var strictRow: View
     private lateinit var strictCard: View
+    private lateinit var strictSub: TextView
+    private var updatingStrictSwitch = false
     private lateinit var gateSetupTitle: TextView
     private lateinit var gateSetupSub: TextView
     private lateinit var notificationSetupTitle: TextView
     private lateinit var notificationSetupSub: TextView
-    private lateinit var perAppMap: Map<String, Long>
+    private var perAppMap: Map<String, Long> = emptyMap()
     private lateinit var screenTimeBox: LinearLayout
     private lateinit var scheduleBox: LinearLayout
+
+    private val lockdownTicker = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            if (!Blocked.isLockdown(prefs)) return
+            Blocked.checkClockTamper(prefs)
+            if (!Blocked.isLockdown(prefs)) {
+                refresh()
+                FocusScheduler.schedule(this@MainActivity)
+                return
+            }
+            rebuildNoticeCard(lockdown = true)
+            focusMeta.text = LOCKDOWN_META_TEXT
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
 
     private class Cell(val dot: View, val value: TextView)
 
@@ -79,7 +112,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ui.contentWidth(), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
-        // header
+        // Header
         column.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -94,15 +127,17 @@ class MainActivity : Activity() {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(ui.heading("Guardrail", 20f))
-                addView(ui.body("Focus windows \u00b7 screen time \u00b7 DNS", 12.5f).apply { setPadding(0, ui.dp(2), 0, 0) })
+                addView(ui.body("Minimalist launcher \u00b7 focus windows \u00b7 DNS", 12.5f).apply {
+                    setPadding(0, ui.dp(2), 0, 0)
+                })
             })
         })
 
-        // focus status
+        // Hero focus status
         val focusCard = ui.card()
         focusCard.addView(ui.eyebrow("Status"))
         focusDot = ui.dot(Ui.C.FAINT, 10)
-        focusState = ui.heading("", 22f)
+        focusState = ui.heading("", 21f)
         focusCard.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -111,99 +146,166 @@ class MainActivity : Activity() {
         }, lpTop(ui.dp(12)))
         focusMeta = ui.mono("", 12.5f, Ui.C.DIM)
         focusCard.addView(focusMeta, lpTop(ui.dp(6)))
-        column.addView(focusCard, topMargin(ui.dp(24)))
+        column.addView(focusCard, topMargin(ui.dp(22)))
 
-        // capability status
+        // Capability strip
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        gateCell = statusCell(statusRow, "App gate", first = true)
-        vpnCell = statusCell(statusRow, "DNS filter", first = false)
-        ownerCell = statusCell(statusRow, "Owner lock", first = false)
+        launcherCell = statusCell(statusRow, "Home", first = true)
+        gateCell = statusCell(statusRow, "Gate", first = false)
+        vpnCell = statusCell(statusRow, "DNS", first = false)
+        ownerCell = statusCell(statusRow, "Owner", first = false)
         column.addView(ui.card().apply {
             setPadding(ui.dp(2), ui.dp(2), ui.dp(2), ui.dp(2))
             addView(statusRow)
         }, topMargin(ui.dp(12)))
 
-        // dns filter
+        // Lockdown notice container (rebuilt dynamically for cooldown countdown)
+        noticeContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(noticeContainer, topMargin(ui.dp(12)))
+
+        // Minimalist Launcher card
+        column.addView(ui.eyebrow("Minimalist launcher"), topMargin(ui.dp(24)))
+        val launcherCard = ui.card().apply { setPadding(0, 0, 0, 0) }
+        launcherStatusSub = ui.body("", 12.5f).apply { setPadding(0, ui.dp(2), 0, 0) }
+        launcherCard.addView(ui.row().apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(ui.heading("Set as default home launcher", 15f))
+                addView(launcherStatusSub)
+            })
+            addView(ui.chevron())
+            setOnClickListener { requestDefaultLauncher() }
+        })
+        launcherCard.addView(ui.hairline())
+        launcherCard.addView(navRow(null, "Open minimalist home", "Text-only apps, folders, drawer & mindful delay") {
+            startActivity(Intent(this, HomeActivity::class.java))
+        })
+        launcherCard.addView(ui.hairline())
+        launcherCard.addView(navRow(null, "Appearance & gestures", "Alignment, font size, OLED black, swipes, mindful delay") {
+            showAppearanceDialog()
+        })
+        column.addView(launcherCard, topMargin(ui.dp(11)))
+
+        // DNS filter card
         dnsSwitch = toggle()
         dnsSwitch.setOnCheckedChangeListener { _, checked ->
             if (updatingDnsSwitch) return@setOnCheckedChangeListener
             if (checked) startDns() else stopDns()
         }
+        dnsScheduleSwitch = toggle()
+        dnsScheduleSwitch.setOnCheckedChangeListener { _, checked ->
+            if (updatingDnsSwitch) return@setOnCheckedChangeListener
+            Blocked.setDnsFollowSchedule(prefs, checked)
+            FocusScheduler.schedule(this)
+            Toast.makeText(
+                this,
+                if (checked) "DNS filters only during active focus windows or lockdown, while DNS filter is on"
+                else "DNS filters continuously while DNS filter is on",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        column.addView(ui.eyebrow("DNS filter"), topMargin(ui.dp(24)))
         column.addView(ui.card().apply {
+            setPadding(0, 0, 0, 0)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(ui.heading("Enable DNS filter", 15f))
+                    addView(ui.body("Blocks listed domains locally via split-tunnel VPN.", 12.5f).apply {
+                        setPadding(0, ui.dp(2), 0, 0)
+                    })
+                })
+                addView(dnsSwitch)
+            })
+            addView(ui.hairline())
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12))
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(ui.heading("Follow focus schedule", 14.5f))
+                    addView(ui.body("Filter during focus windows or lockdown while DNS filter is on", 12.5f).apply {
+                        setPadding(0, ui.dp(2), 0, 0)
+                    })
+                })
+                addView(dnsScheduleSwitch)
+            })
+            addView(ui.hairline())
+            addView(navRow(null, "Edit blocked domains", "Customize domains blocked by Guardrail DNS") {
+                showDomainEditor()
+            })
+        }, topMargin(ui.dp(11)))
+
+        // Screen time
+        column.addView(ui.eyebrow("Screen time"), topMargin(ui.dp(26)))
+        screenTimeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(screenTimeBox, topMargin(ui.dp(11)))
+
+        // Timetable
+        column.addView(ui.eyebrow("Timetable"), topMargin(ui.dp(26)))
+        scheduleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(scheduleBox, topMargin(ui.dp(11)))
+
+        // Protection setup
+        column.addView(ui.eyebrow("Protection setup"), topMargin(ui.dp(26)))
+        val setupCard = ui.card().apply { setPadding(0, 0, 0, 0) }
+        setupCard.addView(gateAccessRow())
+        setupCard.addView(ui.hairline())
+        setupCard.addView(notificationAccessRow())
+        setupCard.addView(ui.hairline())
+        setupCard.addView(navRow("03", "Optional device-owner lock", "Advanced hardening; uninstall lock & time lock") { hardMode() })
+        setupCard.addView(ui.hairline())
+        setupCard.addView(navRow("04", "Quick presets", "Focus, deep work, family, wind-down") { showPresets() })
+        setupCard.addView(ui.hairline())
+        setupCard.addView(navRow("05", "Focus preview", "Read-only preview (uses no emergency unlocks)") {
+            startActivity(
+                Intent(this, BlockedAppActivity::class.java)
+                    .putExtra(BlockedAppActivity.EXTRA_PKG, "com.google.android.youtube")
+                    .putExtra(BlockedAppActivity.EXTRA_PREVIEW, true)
+            )
+        })
+        column.addView(setupCard, topMargin(ui.dp(11)))
+        column.addView(ui.body(
+            "Android 8.0+ (API 26). Launcher mode blocks scheduled apps without Accessibility. " +
+                "Accessibility adds hard gating for Recents, notifications & Incognito.",
+            12.5f
+        ), topMargin(ui.dp(9)))
+
+        // Strict mode — always visible so enforcement never hides behind Device Owner status.
+        strictSwitch = toggle()
+        strictSwitch.setOnCheckedChangeListener { _, checked ->
+            if (updatingStrictSwitch) return@setOnCheckedChangeListener
+            Blocked.setStrictBypass(prefs, checked)
+            FocusScheduler.schedule(this)
+            refresh()
+        }
+        strictSub = ui.body("", 12.5f).apply {
+            setPadding(0, ui.dp(2), 0, 0)
+        }
+        strictCard = ui.card().apply {
+            visibility = View.VISIBLE
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    addView(ui.heading("DNS filter", 15f))
-                    addView(ui.body("Blocks listed domains via DNS. Custom DNS or DoH may bypass; allowed lookups go to your network resolver.", 12.5f).apply { setPadding(0, ui.dp(2), 0, 0) })
+                    addView(ui.heading("Strict mode", 15f))
+                    addView(strictSub)
                 })
-                addView(dnsSwitch)
+                addView(strictSwitch)
             })
-        }, topMargin(ui.dp(12)))
-
-        // lockdown notice
-        noticeCard = ui.noticeCard(
-            eyebrow = "Lockdown",
-            title = "Clock tamper detected",
-            bodyText = "The clock moved out of sync, so restricted apps stay locked. " +
-                "Home, Settings, Phone, and Guardrail remain available for recovery.",
-            action = "Clear lockdown"
-        ) { Blocked.clearLockdown(prefs); refresh() }
-        column.addView(noticeCard, topMargin(ui.dp(12)))
-
-        // screen time
-        column.addView(ui.eyebrow("Screen time"), topMargin(ui.dp(28)))
-        screenTimeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(screenTimeBox, topMargin(ui.dp(11)))
-
-        // timetable
-        column.addView(ui.eyebrow("Timetable"), topMargin(ui.dp(28)))
-        scheduleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(scheduleBox, topMargin(ui.dp(11)))
-
-        // setup
-        column.addView(ui.eyebrow("Protection setup"), topMargin(ui.dp(28)))
-        val setupCard = ui.card().apply { setPadding(0, 0, 0, 0) }
-        setupCard.addView(gateAccessRow())
-        setupCard.addView(ui.hairline())
-        setupCard.addView(notificationAccessRow())
-        setupCard.addView(ui.hairline())
-        setupCard.addView(navRow("03", "Optional device-owner lock", "Advanced setup; not required for app blocking") { hardMode() })
-        setupCard.addView(ui.hairline())
-        setupCard.addView(navRow("04", "Quick presets", "Focus, deep work, family, wind-down") { showPresets() })
-        setupCard.addView(ui.hairline())
-        setupCard.addView(navRow("05", "Focus preview", "See what a blocked app looks like") {
-            startActivity(
-                Intent(this, BlockedAppActivity::class.java)
-                    .putExtra(BlockedAppActivity.EXTRA_PKG, "com.google.android.youtube")
-            )
-        })
-        column.addView(setupCard, topMargin(ui.dp(11)))
-        column.addView(ui.body(
-            "Android 8.0+ (API 26). App blocking uses Accessibility access; DNS filtering is optional and uses Android's VPN consent. Background behavior can vary by manufacturer.",
-            12.5f
-        ), topMargin(ui.dp(9)))
-
-        // strict mode
-        strictSwitch = toggle()
-        strictSwitch.setOnCheckedChangeListener { _, checked -> Blocked.setStrictBypass(prefs, checked) }
-        strictRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                addView(ui.heading("Strict mode", 15f))
-                addView(ui.body("No emergency unlocks while this is on", 12.5f).apply { setPadding(0, ui.dp(2), 0, 0) })
-            })
-            addView(strictSwitch)
         }
-        strictCard = ui.card().apply { addView(strictRow) }
         column.addView(strictCard, topMargin(ui.dp(12)))
 
         setContentView(ScrollView(this).apply {
@@ -215,69 +317,173 @@ class MainActivity : Activity() {
                 addView(column)
             }, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         })
+
+        if (intent?.getBooleanExtra(EXTRA_OPEN_APPEARANCE, false) == true) {
+            mainHandler.post { showAppearanceDialog() }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_APPEARANCE, false) == true) {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) showAppearanceDialog()
+            }
+        }
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(lockdownTicker)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(lockdownTicker)
+        executor.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
         refresh()
         FocusScheduler.schedule(this)
+        startLockdownTicker()
+    }
+
+    private fun startLockdownTicker() {
+        mainHandler.removeCallbacks(lockdownTicker)
+        if (Blocked.isLockdown(prefs)) {
+            mainHandler.postDelayed(lockdownTicker, 1000L)
+        }
     }
 
     private fun refresh() {
+        Blocked.checkClockTamper(prefs)
+        val lockdown = Blocked.isLockdown(prefs)
         val now = LocalTime.now()
         val restrictedApps = Blocked.restrictedApps(prefs)
         val activeApps = restrictedApps.filter { Blocked.windowActive(it, prefs, now) }
-        val active = activeApps.isNotEmpty()
-        if (active) {
-            focusState.text = getString(R.string.focus_active)
-            focusState.setTextColor(Ui.C.ACCENT)
-            focusMeta.text = resources.getQuantityString(
-                R.plurals.restricted_apps_active,
-                activeApps.size,
-                activeApps.size
-            )
-            focusDot.background = ui.circle(Ui.C.ACCENT)
-        } else {
-            focusState.text = getString(R.string.focus_inactive)
-            focusState.setTextColor(Ui.C.TEXT)
-            focusMeta.text = getString(R.string.focus_schedules_below)
-            focusDot.background = ui.circle(Ui.C.FAINT)
+        val isLauncher = AppCatalog.isDefaultLauncher(this)
+        val gateEnabled = FocusScheduler.gateActive(this)
+        val enforced = isLauncher || gateEnabled
+
+        when {
+            lockdown -> {
+                focusState.text = getString(R.string.focus_lockdown)
+                focusState.setTextColor(Ui.C.DANGER)
+                focusMeta.text = LOCKDOWN_META_TEXT
+                focusDot.background = ui.circle(Ui.C.DANGER)
+            }
+            activeApps.isNotEmpty() && enforced -> {
+                focusState.text = getString(R.string.focus_active)
+                focusState.setTextColor(Ui.C.ACCENT)
+                focusMeta.text = resources.getQuantityString(
+                    R.plurals.restricted_apps_active,
+                    activeApps.size,
+                    activeApps.size
+                )
+                focusDot.background = ui.circle(Ui.C.ACCENT)
+            }
+            activeApps.isNotEmpty() -> {
+                focusState.text = getString(R.string.focus_not_enforced)
+                focusState.setTextColor(Ui.C.DIM)
+                focusMeta.text = getString(R.string.focus_not_enforced_meta)
+                focusDot.background = ui.circle(Ui.C.FAINT)
+            }
+            else -> {
+                focusState.text = getString(R.string.focus_inactive)
+                focusState.setTextColor(Ui.C.TEXT)
+                focusMeta.text = getString(R.string.focus_schedules_below)
+                focusDot.background = ui.circle(Ui.C.FAINT)
+            }
         }
 
-        val gateEnabled = a11yEnabled()
+        setCell(launcherCell, isLauncher)
         setCell(gateCell, gateEnabled)
-        gateSetupTitle.text = getString(if (gateEnabled) R.string.gate_enabled else R.string.gate_enable)
-        gateSetupSub.text = if (gateEnabled) {
-            getString(R.string.gate_enabled_summary)
+        setCell(vpnCell, DnsVpnService.isActive(this))
+        setCell(ownerCell, ownerEnabled())
+
+        launcherStatusSub.text = if (isLauncher) {
+            "Active as your default home screen"
         } else {
-            getString(R.string.gate_disabled_summary)
+            "Replace your home screen with a calm, distraction-free list"
         }
+
+        gateSetupTitle.text = getString(if (gateEnabled) R.string.gate_enabled else R.string.gate_enable)
+        gateSetupSub.text = getString(if (gateEnabled) R.string.gate_enabled_summary else R.string.gate_disabled_summary)
+
         val notificationsEnabled = notificationsEnabled()
         notificationSetupTitle.text = getString(
             if (notificationsEnabled) R.string.notifications_enabled else R.string.notifications_enable
         )
-        notificationSetupSub.text = if (notificationsEnabled) {
-            getString(R.string.notifications_enabled_summary)
-        } else {
-            getString(R.string.notifications_disabled_summary)
-        }
-        setCell(vpnCell, vpnRunning())
-        setCell(ownerCell, ownerEnabled())
+        notificationSetupSub.text = getString(
+            if (notificationsEnabled) R.string.notifications_enabled_summary else R.string.notifications_disabled_summary
+        )
 
         updatingDnsSwitch = true
-        dnsSwitch.isChecked = vpnRunning()
+        dnsSwitch.isChecked = DnsVpnService.isActive(this)
+        dnsScheduleSwitch.isChecked = Blocked.dnsFollowSchedule(prefs)
         updatingDnsSwitch = false
 
-        Blocked.checkClockTamper(prefs)
-        noticeCard.visibility = if (Blocked.isLockdown(prefs)) View.VISIBLE else View.GONE
+        rebuildNoticeCard(lockdown)
 
-        strictCard.visibility = if (ownerEnabled()) View.VISIBLE else View.GONE
-        strictSwitch.isEnabled = ownerEnabled()
-        strictSwitch.isChecked = Blocked.strictBypass(prefs)
+        // Always show strict mode — enforcement honors strict_no_bypass even without Device Owner.
+        val strictOn = Blocked.strictBypass(prefs)
+        strictCard.visibility = View.VISIBLE
+        strictSwitch.isEnabled = true
+        strictSwitch.alpha = 1f
+        strictSub.text = "No emergency unlocks or 2-min bypass while on. Active immediately even without Device Owner." +
+            if (ownerEnabled()) " (Device Owner active)" else ""
+        updatingStrictSwitch = true
+        strictSwitch.isChecked = strictOn
+        updatingStrictSwitch = false
 
-        perAppMap = Usage.todayPerApp(this)
-        rebuildScreenTime()
         rebuildSchedule()
+        loadUsageAsync()
+    }
+
+    private fun rebuildNoticeCard(lockdown: Boolean) {
+        noticeContainer.removeAllViews()
+        if (!lockdown) return
+        val remainingMs = Blocked.manualClearCooldownRemainingMs(prefs)
+        val remainingSec = ((remainingMs + 999L) / 1000L).toInt()
+        val actionText = if (remainingMs > 0L) {
+            "Manual clear available in ${remainingSec / 60}:${String.format(Locale.US, "%02d", remainingSec % 60)}"
+        } else {
+            "Clear lockdown"
+        }
+        val bodyText = "The clock moved out of sync. Sync your time automatically to clear lockdown immediately, " +
+            "or wait out the 5-minute cooldown for a manual clear."
+        noticeContainer.addView(
+            ui.noticeCard("Lockdown", "Clock tamper detected", bodyText, actionText) {
+                if (Blocked.clearLockdown(prefs)) {
+                    mainHandler.removeCallbacks(lockdownTicker)
+                    refresh()
+                    FocusScheduler.schedule(this)
+                } else {
+                    Toast.makeText(this, "Restore automatic time or wait for the cooldown", Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
+            }
+        )
+    }
+
+    private fun loadUsageAsync() {
+        if (!Usage.hasAccess(this)) {
+            perAppMap = emptyMap()
+            rebuildScreenTime()
+            return
+        }
+        executor.execute {
+            val loaded = Usage.todayPerApp(this)
+            mainHandler.post {
+                if (isDestroyed) return@post
+                perAppMap = loaded
+                rebuildScreenTime()
+                rebuildSchedule()
+            }
+        }
     }
 
     private fun setCell(cell: Cell, on: Boolean) {
@@ -288,26 +494,21 @@ class MainActivity : Activity() {
 
     private fun rebuildScreenTime() {
         screenTimeBox.removeAllViews()
-
         if (!Usage.hasAccess(this)) {
             screenTimeBox.addView(ui.body("Let the phone read its own usage. Nothing leaves the device.", 13f))
             screenTimeBox.addView(navRow(null, "Enable usage access", "Opens Settings \u2192 Usage access") {
-                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)); refresh()
+                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
             }, topMargin(ui.dp(10)))
             return
         }
-
         val perApp = perAppMap.toList().sortedByDescending { it.second }
         val total = perApp.sumOf { it.second }
         val restrictedApps = Blocked.restrictedApps(prefs)
         val blockedUse = perAppMap.filterKeys { it in restrictedApps }.values.sum()
-        Log.i(TAG, "screenTime today=${total}ms apps=${perApp.size} access=true")
-
         val summary = "today \u00b7 ${perApp.size} apps" +
             if (blockedUse > 0) " \u00b7 ${Usage.mmss(blockedUse)} in restricted apps" else ""
         screenTimeBox.addView(ui.heading(Usage.mmss(total), 26f))
         screenTimeBox.addView(ui.body(summary, 12.5f).apply { setPadding(0, ui.dp(3), 0, 0) })
-
         val card = ui.card().apply { setPadding(0, 0, 0, 0) }
         perApp.take(7).forEachIndexed { i, (pkg, ms) ->
             if (i > 0) card.addView(ui.hairline())
@@ -318,51 +519,58 @@ class MainActivity : Activity() {
 
     private fun rebuildSchedule() {
         scheduleBox.removeAllViews()
-
         val card = ui.card().apply { setPadding(0, 0, 0, 0) }
         val usageAccess = Usage.hasAccess(this)
         val restrictedApps = Blocked.restrictedApps(prefs).sortedBy { appLabel(it).lowercase() }
         if (restrictedApps.isEmpty()) {
-            card.addView(ui.body("No apps selected yet. Choose installed apps to start a focus schedule.", 13f))
+            card.addView(ui.body("No apps selected yet. Choose installed apps to start a focus schedule.", 13f).apply {
+                setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
+            })
         }
         restrictedApps.forEachIndexed { i, pkg ->
             val installed = isInstalled(pkg)
             val limit = Blocked.limitMinutes(pkg, prefs)
-            val used = if (usageAccess) Usage.todayFor(this, pkg) else 0L
+            val delay = Blocked.mindfulDelaySeconds(pkg, prefs)
+            val used = if (usageAccess) perAppMap[pkg] ?: 0L else 0L
             val progress = if (limit > 0 && usageAccess) (used.toFloat() / (limit * 60_000f)).coerceIn(0f, 1f) else null
-            val sub = if (!installed) "Not installed" else
-                Blocked.describeWindow(pkg, prefs) + if (limit > 0) {
-                    if (usageAccess) " \u00b7 ${limit}m/day \u00b7 ${Usage.mmss(used)} used"
-                    else " \u00b7 ${limit}m/day \u00b7 Usage access needed"
-                } else ""
+            val sub = if (!installed) "Not installed" else buildString {
+                append(Blocked.describeWindow(pkg, prefs))
+                if (limit > 0) {
+                    append(
+                        if (usageAccess) " \u00b7 ${limit}m/day \u00b7 ${Usage.mmss(used)} used"
+                        else " \u00b7 ${limit}m/day \u00b7 Usage access needed"
+                    )
+                }
+                if (delay > 0) append(" \u00b7 ${delay}s pause")
+            }
             if (i > 0) card.addView(ui.hairline())
             card.addView(appRow(appIcon(pkg), appLabel(pkg), sub, installed, progress) {
                 if (installed) editAppDialog(pkg)
             })
         }
         scheduleBox.addView(card)
-        scheduleBox.addView(ui.body("Tap an installed app to set its window and daily limit.", 12.5f).apply {
+        scheduleBox.addView(ui.body("Tap an installed app to set windows, daily limit, or mindful pause.", 12.5f).apply {
             setPadding(0, ui.dp(10), 0, 0)
         })
-        scheduleBox.addView(navRow(null, "Choose apps to restrict", "${restrictedApps.size} selected · add or remove installed apps") {
+        scheduleBox.addView(navRow(null, "Choose apps to restrict", "${restrictedApps.size} selected \u00b7 add or remove installed apps") {
             showAppPicker()
         }, topMargin(ui.dp(10)))
     }
 
     private fun statusCell(parent: LinearLayout, label: String, first: Boolean): Cell {
         if (!first) parent.addView(vline())
-        val dot = ui.dot(Ui.C.FAINT)
-        val value = ui.mono("\u2014", 13f, Ui.C.DIM)
+        val dot = ui.dot(Ui.C.FAINT, 7)
+        val value = ui.mono("\u2014", 12f, Ui.C.DIM)
         parent.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14))
+            setPadding(ui.dp(10), ui.dp(12), ui.dp(10), ui.dp(12))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addView(ui.eyebrow(label))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, ui.dp(8), 0, 0)
-                addView(dot, LinearLayout.LayoutParams(ui.dp(8), ui.dp(8)).apply { marginEnd = ui.dp(8) })
+                setPadding(0, ui.dp(6), 0, 0)
+                addView(dot, LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)).apply { marginEnd = ui.dp(6) })
                 addView(value)
             })
         })
@@ -402,9 +610,7 @@ class MainActivity : Activity() {
 
     private fun gateAccessRow(): LinearLayout {
         gateSetupTitle = ui.heading(getString(R.string.gate_enable), 15f)
-        gateSetupSub = ui.body(getString(R.string.gate_disabled_summary), 12.5f)
-            .apply { setPadding(0, ui.dp(2), 0, 0) }
-
+        gateSetupSub = ui.body(getString(R.string.gate_disabled_summary), 12.5f).apply { setPadding(0, ui.dp(2), 0, 0) }
         return ui.row().apply {
             addView(ui.mono("01", 12f, Ui.C.FAINT).apply {
                 layoutParams = LinearLayout.LayoutParams(ui.dp(28), ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -419,9 +625,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle(R.string.accessibility_disclosure_title)
-                    .setMessage(
-                        R.string.accessibility_disclosure_message
-                    )
+                    .setMessage(R.string.accessibility_disclosure_message)
                     .setNegativeButton(R.string.not_now, null)
                     .setPositiveButton(R.string.continue_to_settings) { _, _ ->
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -433,9 +637,9 @@ class MainActivity : Activity() {
 
     private fun notificationAccessRow(): LinearLayout {
         notificationSetupTitle = ui.heading(getString(R.string.notifications_enable), 15f)
-        notificationSetupSub = ui.body(getString(R.string.notifications_disabled_summary), 12.5f)
-            .apply { setPadding(0, ui.dp(2), 0, 0) }
-
+        notificationSetupSub = ui.body(getString(R.string.notifications_disabled_summary), 12.5f).apply {
+            setPadding(0, ui.dp(2), 0, 0)
+        }
         return ui.row().apply {
             addView(ui.mono("02", 12f, Ui.C.FAINT).apply {
                 layoutParams = LinearLayout.LayoutParams(ui.dp(28), ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -468,10 +672,11 @@ class MainActivity : Activity() {
                     max = 1000
                     this.progress = (progress * max).toInt()
                     isIndeterminate = false
-                    contentDescription = "${(progress * 100).toInt()} percent of daily limit used"
                     progressTintList = ColorStateList.valueOf(Ui.C.ACCENT)
                     progressBackgroundTintList = ColorStateList.valueOf(Ui.C.SURFACE2)
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(4)).apply { topMargin = ui.dp(8) }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(4)).apply {
+                        topMargin = ui.dp(8)
+                    }
                 })
             })
             if (enabled) addView(ui.chevron())
@@ -481,25 +686,111 @@ class MainActivity : Activity() {
 
     // ---- dialogs ----
 
-    private fun showPresets() {
-        val presets = listOf(
-            "Focus" to listOf(Blocked.Window(Blocked.START_HOUR * 60, Blocked.END_HOUR * 60)),
-            "Deep work" to listOf(Blocked.Window(8 * 60, 18 * 60)),
-            "Family time" to listOf(Blocked.Window(18 * 60, 21 * 60)),
-            "Wind-down" to listOf(Blocked.Window(22 * 60, 7 * 60)),
-            "Unblock everything" to emptyList()
+    private fun showAppearanceDialog() {
+        val options = arrayOf(
+            "Text alignment: ${Blocked.textAlign(prefs).label}",
+            "Text size: ${Blocked.textSize(prefs).label}",
+            "Pure OLED black: ${if (Blocked.oledBlack(prefs)) "On" else "Off"}",
+            "Show screen time on Home: ${if (Blocked.showUsageOnHome(prefs)) "On" else "Off"}",
+            "Auto-open single search match: ${if (Blocked.autoOpenSearch(prefs)) "On" else "Off"}",
+            "Default mindful pause: ${Blocked.defaultMindfulDelaySeconds(prefs)}s",
+            "Swipe left app: ${Blocked.swipeLeftApp(prefs)?.let { appLabel(it) } ?: "Camera (default)"}",
+            "Swipe right app: ${Blocked.swipeRightApp(prefs)?.let { appLabel(it) } ?: "Phone (default)"}"
         )
         AlertDialog.Builder(this)
-            .setTitle("Presets")
-            .setItems(presets.map { it.first }.toTypedArray()) { _, which ->
-                val windows = presets[which].second
-                Blocked.restrictedApps(prefs).forEach { pkg ->
-                    Blocked.setCustomWindows(pkg, prefs, windows)
-                    if (windows.isEmpty()) Blocked.setLimitMinutes(pkg, prefs, 0)
+            .setTitle("Appearance & gestures")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        val modes = TextAlignMode.entries
+                        AlertDialog.Builder(this)
+                            .setTitle("Text alignment")
+                            .setItems(modes.map { it.label }.toTypedArray()) { _, i ->
+                                Blocked.setTextAlign(prefs, modes[i])
+                                showAppearanceDialog()
+                            }.show()
+                    }
+                    1 -> {
+                        val modes = TextSizeMode.entries
+                        AlertDialog.Builder(this)
+                            .setTitle("Text size")
+                            .setItems(modes.map { it.label }.toTypedArray()) { _, i ->
+                                Blocked.setTextSize(prefs, modes[i])
+                                showAppearanceDialog()
+                            }.show()
+                    }
+                    2 -> { Blocked.setOledBlack(prefs, !Blocked.oledBlack(prefs)); showAppearanceDialog() }
+                    3 -> { Blocked.setShowUsageOnHome(prefs, !Blocked.showUsageOnHome(prefs)); showAppearanceDialog() }
+                    4 -> { Blocked.setAutoOpenSearch(prefs, !Blocked.autoOpenSearch(prefs)); showAppearanceDialog() }
+                    5 -> {
+                        val choices = listOf(0, 5, 10, 15, 30)
+                        AlertDialog.Builder(this)
+                            .setTitle("Default mindful pause before launching apps")
+                            .setItems(choices.map { if (it == 0) "Off" else "${it}s" }.toTypedArray()) { _, i ->
+                                Blocked.setDefaultMindfulDelaySeconds(prefs, choices[i])
+                                showAppearanceDialog()
+                            }.show()
+                    }
+                    6 -> pickSwipeApp("Swipe left app") { Blocked.setSwipeLeftApp(prefs, it); showAppearanceDialog() }
+                    7 -> pickSwipeApp("Swipe right app") { Blocked.setSwipeRightApp(prefs, it); showAppearanceDialog() }
                 }
+            }
+            .setPositiveButton("Done", null)
+            .show()
+    }
 
+    private fun pickSwipeApp(title: String, onPick: (String?) -> Unit) {
+        val apps = AppCatalog.drawerApps(this)
+        val labels = (listOf("Default") + apps.map { it.label }).toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(labels) { _, i ->
+                onPick(if (i == 0) null else apps[i - 1].packageName)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showDomainEditor() {
+        val current = FocusPolicyEngine.serializeDomainList(Blocked.customDomains(prefs))
+        val input = EditText(this).apply {
+            setText(current)
+            hint = "One domain per line (e.g. youtube.com)"
+            setTextColor(Ui.C.TEXT)
+            setHintTextColor(Ui.C.FAINT)
+            minLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Blocked domains")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val parsed = FocusPolicyEngine.parseDomainList(input.text?.toString().orEmpty())
+                Blocked.setCustomDomains(prefs, parsed)
                 FocusScheduler.schedule(this)
-                Toast.makeText(this, "${presets[which].first} applied", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "${parsed.size} domains saved \u00b7 applies immediately", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Reset defaults") { _, _ ->
+                Blocked.resetDomainsToDefault(prefs)
+                Toast.makeText(this, "Default blocklist restored \u00b7 applies immediately", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showPresets() {
+        val presets = FocusPreset.entries
+        AlertDialog.Builder(this)
+            .setTitle("Presets")
+            .setItems(presets.map { "${it.title} \u2014 ${it.subtitle}" }.toTypedArray()) { _, which ->
+                val preset = presets[which]
+                Blocked.restrictedApps(prefs).forEach { pkg ->
+                    Blocked.setCustomWindows(pkg, prefs, preset.windows)
+                    if (preset.clearsLimits) Blocked.setLimitMinutes(pkg, prefs, 0)
+                }
+                FocusScheduler.schedule(this)
+                Toast.makeText(this, "${preset.title} applied", Toast.LENGTH_SHORT).show()
                 refresh()
             }
             .setNegativeButton("Cancel", null)
@@ -512,25 +803,16 @@ class MainActivity : Activity() {
             Toast.makeText(this, "No launchable apps were found", Toast.LENGTH_LONG).show()
             return
         }
-
         val selectablePackages = apps.mapTo(mutableSetOf()) { it.packageName }
-        val selected = Blocked.restrictedApps(prefs)
-            .filter { it in selectablePackages }
-            .toMutableSet()
+        val selected = Blocked.restrictedApps(prefs).filter { it in selectablePackages }.toMutableSet()
         val visibleApps = apps.toMutableList()
-        val adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_multiple_choice,
-            visibleApps.map { it.label }
-        )
+        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, visibleApps.map { it.label })
         val appList = ListView(this).apply {
             choiceMode = ListView.CHOICE_MODE_MULTIPLE
             this.adapter = adapter
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ui.dp(360)
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(360))
         }
+        visibleApps.forEachIndexed { index, app -> appList.setItemChecked(index, app.packageName in selected) }
         val selectionCount = ui.body(
             resources.getQuantityString(R.plurals.selected_apps_count, selected.size, selected.size),
             12.5f
@@ -541,26 +823,18 @@ class MainActivity : Activity() {
             adapter.clear()
             adapter.addAll(visibleApps.map { it.label })
             appList.clearChoices()
-            visibleApps.forEachIndexed { index, app ->
-                appList.setItemChecked(index, app.packageName in selected)
-            }
+            visibleApps.forEachIndexed { index, app -> appList.setItemChecked(index, app.packageName in selected) }
         }
         appList.setOnItemClickListener { _, _, position, _ ->
             val packageName = visibleApps[position].packageName
             if (appList.isItemChecked(position)) selected.add(packageName) else selected.remove(packageName)
-            selectionCount.text = resources.getQuantityString(
-                R.plurals.selected_apps_count,
-                selected.size,
-                selected.size
-            )
+            selectionCount.text = resources.getQuantityString(R.plurals.selected_apps_count, selected.size, selected.size)
         }
-
         val search = SearchView(this).apply {
             isIconifiedByDefault = false
             queryHint = "Search installed apps"
             setOnQueryTextListener(object : SearchView.OnQueryTextListener {
                 override fun onQueryTextSubmit(query: String?): Boolean = false
-
                 override fun onQueryTextChange(newText: String?): Boolean {
                     updateResults(newText.orEmpty())
                     return true
@@ -570,10 +844,7 @@ class MainActivity : Activity() {
         val pickerContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(20), 0, ui.dp(20), 0)
-            addView(search, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ))
+            addView(search)
             addView(ui.body(
                 "Home, Settings, the default Phone app, and Guardrail remain available during lockdown for recovery.",
                 12.5f
@@ -581,7 +852,6 @@ class MainActivity : Activity() {
             addView(selectionCount)
             addView(appList)
         }
-
         AlertDialog.Builder(this)
             .setTitle("Choose restricted apps")
             .setView(pickerContent)
@@ -596,46 +866,32 @@ class MainActivity : Activity() {
 
     private fun editAppDialog(pkg: String) {
         data class EditableWindow(var start: Int, var end: Int)
-
+        // Preserve empty windows list so opening a disabled app does NOT silently re-add 07:00-19:00.
         val windows = Blocked.windowsFor(pkg, prefs)
             .map { EditableWindow(it.start, it.end) }
             .toMutableList()
-            .ifEmpty {
-                mutableListOf(EditableWindow(Blocked.START_HOUR * 60, Blocked.END_HOUR * 60))
-            }
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(20), ui.dp(4), ui.dp(20), 0)
         }
-
         val windowContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun renderWindows() {
             windowContainer.removeAllViews()
             if (windows.isEmpty()) {
-                windowContainer.addView(ui.body("No time windows · daily limit still applies", 12.5f))
+                windowContainer.addView(ui.body("No time windows \u00b7 daily limit & mindful pause still apply", 12.5f))
             }
             windows.forEachIndexed { index, window ->
-                val panel = ui.card().apply {
-                    setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
-                }
+                val panel = ui.card().apply { setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10)) }
                 panel.addView(LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    addView(ui.heading("Window ${index + 1}", 14f), LinearLayout.LayoutParams(
-                        0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        1f
-                    ))
+                    addView(ui.heading("Window ${index + 1}", 14f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     addView(ui.ghost("Remove") {
                         windows.removeAt(index)
                         renderWindows()
-                    }.apply { textSize = 12f }, LinearLayout.LayoutParams(
-                        ui.dp(88),
-                        ui.dp(42)
-                    ))
+                    }.apply { textSize = 12f }, LinearLayout.LayoutParams(ui.dp(88), ui.dp(42)))
                 })
-
                 val startButton = ui.ghost("Start ${hhmm(window.start)}") {
                     TimePickerDialog(this, { _, hour, minute ->
                         window.start = hour * 60 + minute
@@ -650,16 +906,8 @@ class MainActivity : Activity() {
                 }
                 panel.addView(LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    addView(startButton, LinearLayout.LayoutParams(
-                        0,
-                        ui.dp(44),
-                        1f
-                    ).apply { marginEnd = ui.dp(6) })
-                    addView(endButton, LinearLayout.LayoutParams(
-                        0,
-                        ui.dp(44),
-                        1f
-                    ).apply { marginStart = ui.dp(6) })
+                    addView(startButton, LinearLayout.LayoutParams(0, ui.dp(44), 1f).apply { marginEnd = ui.dp(6) })
+                    addView(endButton, LinearLayout.LayoutParams(0, ui.dp(44), 1f).apply { marginStart = ui.dp(6) })
                 }, topMargin(ui.dp(8)))
                 windowContainer.addView(panel, topMargin(ui.dp(8)))
             }
@@ -673,59 +921,94 @@ class MainActivity : Activity() {
         }, topMargin(ui.dp(8)))
 
         box.addView(ui.body("Daily limit \u00b7 minutes, 0 for none", 12.5f).apply { setPadding(0, ui.dp(14), 0, ui.dp(6)) })
-        val picker = NumberPicker(this).apply {
+        val limitPicker = NumberPicker(this).apply {
             minValue = 0
             maxValue = 1440
             value = Blocked.limitMinutes(pkg, prefs)
         }
-        box.addView(picker)
+        box.addView(limitPicker)
 
-        AlertDialog.Builder(this)
+        box.addView(ui.body("Mindful pause before launch (seconds, 0 for none)", 12.5f).apply { setPadding(0, ui.dp(14), 0, ui.dp(6)) })
+        val delayPicker = NumberPicker(this).apply {
+            minValue = 0
+            maxValue = 60
+            value = Blocked.mindfulDelaySeconds(pkg, prefs)
+        }
+        box.addView(delayPicker)
+
+        val dialog = AlertDialog.Builder(this)
             .setTitle(appLabel(pkg))
-            .setView(box)
-            .setPositiveButton("Save") { _, _ ->
-                Blocked.setCustomWindows(
-                    pkg,
-                    prefs,
-                    windows.map { Blocked.Window(it.start, it.end) }
-                )
-                Blocked.setLimitMinutes(pkg, prefs, picker.value)
-                FocusScheduler.schedule(this)
-                refresh()
-            }
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save", null)
             .setNeutralButton("Disable") { _, _ ->
                 Blocked.setCustomWindows(pkg, prefs, emptyList())
                 Blocked.setLimitMinutes(pkg, prefs, 0)
+                Blocked.clearMindfulDelayOverride(pkg, prefs)
                 FocusScheduler.schedule(this)
                 refresh()
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            limitPicker.clearFocus()
+            delayPicker.clearFocus()
+            val invalid = windows.filter { it.start == it.end }
+            if (invalid.isNotEmpty()) {
+                Toast.makeText(this, "A window's start and end time can't be identical", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            Blocked.setCustomWindows(pkg, prefs, windows.map { TimeWindow(it.start, it.end) })
+            Blocked.setLimitMinutes(pkg, prefs, limitPicker.value)
+            Blocked.setMindfulDelaySeconds(pkg, prefs, delayPicker.value)
+            FocusScheduler.schedule(this)
+            refresh()
+            dialog.dismiss()
+        }
     }
 
     private fun hhmm(m: Int): String {
         val t = LocalTime.MIN.plusMinutes(m.coerceAtLeast(0).toLong())
-        return String.format(Locale.getDefault(), "%02d:%02d", t.hour, t.minute)
+        return String.format(Locale.US, "%02d:%02d", t.hour, t.minute)
     }
 
     // ---- platform ----
 
+    private fun requestDefaultLauncher() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = getSystemService(RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+                startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_HOME), REQ_ROLE_HOME)
+                return
+            }
+        }
+        try {
+            val fake = ComponentName(this, FakeHomeActivity::class.java)
+            packageManager.setComponentEnabledSetting(
+                fake, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP
+            )
+            startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            packageManager.setComponentEnabledSetting(
+                fake, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP
+            )
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
+        }
+    }
+
     private fun hardMode() {
-        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (dpm.isDeviceOwnerApp(packageName)) {
-            val cn = android.content.ComponentName(this, GuardrailAdminReceiver::class.java)
-            dpm.setUninstallBlocked(cn, packageName, true)
-            dpm.setGlobalSetting(cn, Settings.Global.AUTO_TIME, "0")
-            Toast.makeText(this, "Device owner locked", Toast.LENGTH_SHORT).show()
+            val cn = ComponentName(this, GuardrailAdminReceiver::class.java)
+            GuardrailAdminReceiver.applyOwnerHardening(dpm, cn, packageName)
+            Toast.makeText(this, "Device owner hardened (auto-time locked)", Toast.LENGTH_SHORT).show()
         } else {
             val command = "adb shell dpm set-device-owner $packageName/.GuardrailAdminReceiver"
             AlertDialog.Builder(this)
                 .setTitle("Optional device-owner lock")
                 .setMessage(
-                    "This advanced feature is not needed for app blocking. Android only allows device-owner " +
-                        "provisioning on a newly set up or factory-reset device, and setup can erase its data. " +
-                        "Do not reset a phone just to enable this. If you are setting up a managed test device, " +
-                        "copy the ADB command:\n\n$command"
+                    "This advanced feature is not needed for launcher or app blocking. Android only allows device-owner " +
+                        "provisioning on a newly set up or factory-reset device. Copy the ADB command:\n\n$command"
                 )
                 .setNegativeButton("Not now", null)
                 .setPositiveButton("Copy ADB command") { _, _ ->
@@ -746,13 +1029,8 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean(PREFS_ASKED_NOTIF, true).apply()
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
         } else {
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-            } else {
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                    .setData(Uri.fromParts("package", packageName, null))
-            }
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             startActivity(intent)
         }
     }
@@ -763,16 +1041,16 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_VPN && resultCode == RESULT_OK) startVpn()
+        if (requestCode == REQ_ROLE_HOME) refresh()
     }
 
     private fun startVpn() {
         try {
             startForegroundService(Intent(this, DnsVpnService::class.java))
-            Log.i(TAG, "vpn requested")
         } catch (e: Exception) {
             Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
         }
-        postRefresh()
+        mainHandler.postDelayed({ refresh() }, 500)
     }
 
     private fun startDns() {
@@ -782,52 +1060,34 @@ class MainActivity : Activity() {
 
     private fun stopDns() {
         startService(Intent(this, DnsVpnService::class.java).setAction(DnsVpnService.ACTION_STOP))
-        postRefresh()
-    }
-
-    private fun postRefresh() {
-        window.decorView.postDelayed({ refresh() }, 600)
+        mainHandler.postDelayed({ refresh() }, 500)
     }
 
     private fun iconOfSelf(): Drawable = try {
         packageManager.getApplicationIcon(packageName)
-    } catch (e: PackageManager.NameNotFoundException) {
+    } catch (_: PackageManager.NameNotFoundException) {
         ui.shape(Ui.C.ACCENT, ui.dp(11))
     }
 
-    private fun a11yEnabled(): Boolean {
-        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        return am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
-            it.resolveInfo.serviceInfo.packageName == packageName &&
-                it.resolveInfo.serviceInfo.name == GuardrailAccessibilityService::class.java.name
-        }
-    }
-
-    private fun vpnRunning(): Boolean {
-        return DnsVpnService.isRunning
-    }
-
     private fun ownerEnabled(): Boolean =
-        (getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager)
-            .isDeviceOwnerApp(packageName)
+        (getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager).isDeviceOwnerApp(packageName)
 
     private fun isInstalled(pkg: String): Boolean = try {
         packageManager.getApplicationInfo(pkg, 0); true
-    } catch (e: PackageManager.NameNotFoundException) {
+    } catch (_: PackageManager.NameNotFoundException) {
         false
     }
 
     private fun appIcon(pkg: String): Drawable = try {
         packageManager.getApplicationIcon(pkg)
-    } catch (e: PackageManager.NameNotFoundException) {
+    } catch (_: PackageManager.NameNotFoundException) {
         packageManager.defaultActivityIcon
     }
 
-    private fun appLabel(pkg: String): String = try {
+    private fun appLabel(pkg: String): String = Blocked.customLabel(prefs, pkg) ?: try {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-            .takeUnless { it == pkg }
-            ?: packageNameFallback(pkg)
-    } catch (e: PackageManager.NameNotFoundException) {
+            .takeUnless { it == pkg } ?: packageNameFallback(pkg)
+    } catch (_: PackageManager.NameNotFoundException) {
         packageNameFallback(pkg)
     }
 
@@ -838,8 +1098,6 @@ class MainActivity : Activity() {
         else -> pkg.substringAfterLast('.').replace('_', ' ').replaceFirstChar { it.uppercase() }
     }
 
-    // ---- layout helpers ----
-
     private fun lpTop(margin: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = margin }
@@ -848,25 +1106,26 @@ class MainActivity : Activity() {
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = margin }
 
-    private fun vline(): View =
-        View(this).apply {
-            setBackgroundColor(Ui.C.BORDER)
-            layoutParams = LinearLayout.LayoutParams(ui.dp(1), ui.dp(34)).apply { gravity = Gravity.CENTER_VERTICAL }
-        }
+    private fun vline(): View = View(this).apply {
+        setBackgroundColor(Ui.C.BORDER)
+        layoutParams = LinearLayout.LayoutParams(ui.dp(1), ui.dp(34)).apply { gravity = Gravity.CENTER_VERTICAL }
+    }
 
-    private fun toggle(): Switch =
-        Switch(this).apply {
-            thumbTintList = tint(Ui.C.ACCENT, Ui.C.FAINT)
-            trackTintList = tint(Ui.C.a(Ui.C.ACCENT, 0.45f), Ui.C.BORDER)
-        }
+    private fun toggle(): Switch = Switch(this).apply {
+        thumbTintList = tint(Ui.C.ACCENT, Ui.C.FAINT)
+        trackTintList = tint(Ui.C.a(Ui.C.ACCENT, 0.45f), Ui.C.BORDER)
+    }
 
     private fun tint(on: Int, off: Int): ColorStateList =
         ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(on, off))
 
     companion object {
-        private const val TAG = "Guardrail"
+        const val EXTRA_OPEN_APPEARANCE = "open_appearance"
+        private const val LOCKDOWN_META_TEXT =
+            "Clock out of sync \u00b7 syncs to network time or manual clear after cooldown"
         private const val REQ_VPN = 100
         private const val REQ_NOTIF = 200
+        private const val REQ_ROLE_HOME = 300
         private const val PREFS_ASKED_NOTIF = "asked_notif"
     }
 }

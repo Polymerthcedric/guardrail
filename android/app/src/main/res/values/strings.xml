@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Guardrail</string>
-    <string name="accessibility_service_description">Detects when a restricted app opens and shows Guardrail\'s block screen. It inspects Chrome\'s visible interface to detect Incognito. Screen contents stay on this device.</string>
+    <string name="accessibility_service_description">Optional hard guard that detects when a restricted app opens (from Recents, notifications, or links) and shows Guardrail\'s block screen. It also inspects Chrome\'s visible interface to detect Incognito and return you Home. Screen contents stay on this device.</string>
+    <string name="incognito_blocked_toast">Incognito is off in Guardrail</string>
+    <string name="no_emergency_unlocks_left">No emergency unlocks left today</string>
     <string name="accessibility_disclosure_title">Allow app-gating access?</string>
-    <string name="accessibility_disclosure_message">To apply your chosen schedules, Guardrail\'s Accessibility service observes which app is open. It inspects visible Chrome content only to detect Incognito mode. This information is processed on your device and is not uploaded or shared.</string>
+    <string name="accessibility_disclosure_message">Guardrail\'s minimalist launcher blocks restricted apps launched from Home without Accessibility. Enabling Accessibility adds hard gating for Recents, notifications, deep links, and Chrome Incognito. This information is processed on your device and is not uploaded or shared.</string>
     <string name="continue_to_settings">Continue to Settings</string>
     <string name="not_now">Not now</string>
     <string name="vpn_channel_name">Guardrail DNS filter</string>
     <string name="focus_active">Restrictions active</string>
+    <string name="focus_not_enforced">Schedule set \u00b7 not enforced yet</string>
+    <string name="focus_not_enforced_meta">Enable App gate or set Guardrail as your home launcher</string>
+    <string name="focus_lockdown">Lockdown active</string>
     <string name="focus_inactive">No scheduled restrictions</string>
     <string name="focus_schedules_below">Per-app schedules are shown below</string>
     <plurals name="restricted_apps_active">
@@ -20,10 +25,10 @@
     </plurals>
     <string name="gate_enabled">App gate access is on</string>
     <string name="gate_enable">Enable app-gating access</string>
-    <string name="gate_enabled_summary">Enabled in Android Settings · tap to review</string>
-    <string name="gate_disabled_summary">Required for app schedules · activity details stay on this device</string>
+    <string name="gate_enabled_summary">Hard guard active in Android Settings \u00b7 tap to review</string>
+    <string name="gate_disabled_summary">Optional for Recents, notifications &amp; Incognito \u00b7 stays on device</string>
     <string name="notifications_enabled">Focus notifications are on</string>
     <string name="notifications_enable">Enable focus notifications</string>
     <string name="notifications_enabled_summary">Optional status updates for active schedules</string>
-    <string name="notifications_disabled_summary">Optional · show when scheduled restrictions are active</string>
+    <string name="notifications_disabled_summary">Optional \u00b7 show when scheduled restrictions are active</string>
 </resources>
