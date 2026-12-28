@@ -4,7 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -20,25 +20,36 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import dev.fidelco.guardrail.core.DnsAction
+import dev.fidelco.guardrail.core.DnsFilter
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class DnsVpnService : VpnService() {
 
+    @Volatile
     private var running = false
+    @Volatile
     private var tunFd: ParcelFileDescriptor? = null
-    private var upstream: InetSocketAddress? = null
+    private var upstreams: List<InetSocketAddress> = emptyList()
     private var reader: Thread? = null
-    private var upstreamSocket: DatagramSocket? = null
+    private var executor: ExecutorService? = null
     private var callbackRegistered = false
     private var callbackRegisteredAt = 0L
     private var lastRestartAt = 0L
+
+    private val outputLock = Any()
 
     private val handler = Handler(Looper.getMainLooper())
     private val restartRunnable = Runnable { restartTunnel() }
@@ -55,20 +66,23 @@ class DnsVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            prefs().edit().putBoolean(BootReceiver.PREFS_VPN_WANTED, false).commit()
+            prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, false).commit()
             unregisterNetworkCallback()
-            teardown()
+            teardown(removeForeground = true)
+            requestTileUpdate()
             stopSelf()
             return START_NOT_STICKY
         }
         goForeground()
-        if (running) return START_STICKY
+        if (running && tunFd != null) return START_STICKY
         running = true
-        prefs().edit()
-            .putBoolean(BootReceiver.PREFS_VPN_WANTED, true)
-            .putBoolean(BootReceiver.PREFS_VPN_RUNNING, false)
-            .apply()
+        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_WANTED, true).commit()
         start()
-        registerNetworkCallback()
+        if (running && tunFd != null) {
+            registerNetworkCallback()
+        }
+        requestTileUpdate()
         return START_STICKY
     }
 
@@ -112,67 +126,101 @@ class DnsVpnService : VpnService() {
         if (!running) return
         lastRestartAt = SystemClock.elapsedRealtime()
         Log.i(TAG, "network changed \u2014 re-establishing vpn")
-        teardown()
+        // Keep foreground active across restart so Android 12+/15 never kills us mid-swap.
+        teardown(removeForeground = false)
         running = true
-        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, false).apply()
         goForeground()
         start()
+        requestTileUpdate()
     }
-
 
     private fun goForeground() {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(this, 1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(1, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    1,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(1, notification)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "typed startForeground failed, retrying untyped: ${e.message}")
+            try {
+                startForeground(1, notification)
+            } catch (e2: Exception) {
+                Log.e(TAG, "startForeground failed: ${e2.message}")
+            }
         }
     }
 
-    private fun teardown() {
+    private fun teardown(removeForeground: Boolean) {
         running = false
         isRunning = false
-        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, false).apply()
-        reader?.interrupt()
-        upstreamSocket?.close()
-        upstreamSocket = null
-        tunFd?.close()
-        tunFd = null
+        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, false).commit()
+        val oldReader = reader
         reader = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        oldReader?.interrupt()
+        executor?.shutdownNow()
+        executor = null
+        try {
+            tunFd?.close()
+        } catch (_: Exception) {
+        }
+        tunFd = null
+        if (removeForeground) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onDestroy() {
         unregisterNetworkCallback()
         handler.removeCallbacks(restartRunnable)
-        teardown()
+        teardown(removeForeground = true)
+        requestTileUpdate()
         Log.i(TAG, "vpn stopped")
         super.onDestroy()
     }
 
     override fun onRevoke() {
         Log.w(TAG, "vpn revoked by system")
+        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_WANTED, false).commit()
+        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, false).commit()
         unregisterNetworkCallback()
-        teardown()
+        teardown(removeForeground = true)
+        requestTileUpdate()
         stopSelf()
         super.onRevoke()
     }
 
     private fun start() {
-        val resolvers = resolverAddresses()
-        val upstreamAddr = resolvers.firstOrNull()
-        if (upstreamAddr == null) {
-            Log.w(TAG, "vpn start failed: no upstream")
-            stopSelf()
-            return
+        executor?.shutdownNow()
+        executor = Executors.newFixedThreadPool(8)
+
+        val underlay = resolverAddresses()
+        val candidates = LinkedHashSet<InetSocketAddress>()
+        for (addr in underlay) {
+            candidates.add(InetSocketAddress(addr, DnsFilter.DNS_PORT))
         }
-        this.upstream = InetSocketAddress(upstreamAddr, DnsPacket.DNS_PORT)
-        Log.i(TAG, "vpn establishing upstream=${upstreamAddress()} resolvers=${resolvers.size}")
+        for (host in PUBLIC_FALLBACK_RESOLVERS) {
+            try {
+                candidates.add(InetSocketAddress(InetAddress.getByName(host), DnsFilter.DNS_PORT))
+            } catch (_: Exception) {
+            }
+        }
+        upstreams = candidates.toList()
 
         val builder = Builder()
         builder.addAddress("10.1.10.1", 32)
         builder.addAddress("fd00:1:2:3::1", 128)
-        val routed = LinkedHashSet<InetAddress>(resolvers)
+        val routed = LinkedHashSet<InetAddress>()
+        for (u in upstreams) routed.add(u.address)
         for (host in PUBLIC_RESOLVERS) {
             try {
                 routed.add(InetAddress.getByName(host))
@@ -182,50 +230,59 @@ class DnsVpnService : VpnService() {
         for (addr in routed) {
             builder.addRoute(addr, if (addr.address.size == 4) 32 else 128)
         }
-        val advertised = resolvers.ifEmpty { routed.toList() }
-        for (addr in advertised) {
-            builder.addDnsServer(addr)
+        for (u in upstreams.take(4)) {
+            builder.addDnsServer(u.address)
         }
         builder.setMtu(1360)
         try {
             builder.addDisallowedApplication(packageName)
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
         }
 
-        val fd = builder.establish() ?: let {
+        val fd = try {
+            builder.establish()
+        } catch (e: Exception) {
+            Log.e(TAG, "vpn establish threw: ${e.message}")
+            null
+        }
+        if (fd == null) {
             Log.w(TAG, "vpn establish failed (not prepared or revoked)")
+            running = false
+            isRunning = false
+            executor?.shutdownNow()
+            executor = null
+            prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, false).commit()
+            requestTileUpdate()
             stopSelf()
             return
         }
         tunFd = fd
-        val socket = DatagramSocket().apply {
-            protect(this)
-            soTimeout = 3000
-        }
-        upstreamSocket = socket
         isRunning = true
-        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, true).apply()
-        Log.i(TAG, "vpn established")
+        prefs().edit().putBoolean(BootReceiver.PREFS_VPN_RUNNING, true).commit()
+        Log.i(TAG, "vpn established upstreams=${upstreams.map { it.address.hostAddress }}")
+
         val input = FileInputStream(fd.fileDescriptor)
         val output = FileOutputStream(fd.fileDescriptor)
 
         reader = Thread {
-            val buf = ByteArray(1600)
-            var n: Int
+            val buf = ByteArray(4096)
             while (running) {
-                n = try {
+                val n = try {
                     input.read(buf)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     break
                 }
                 if (n < 0) break
                 if (n == 0) {
-                    Thread.sleep(10)
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     continue
                 }
-                if (Log.isLoggable(TAG, Log.VERBOSE)) Log.v(TAG, "read n=$n")
                 try {
-                    handlePacket(buf, n, input, output)
+                    handlePacket(buf, n, output)
                 } catch (t: Throwable) {
                     Log.e(TAG, "packet error: ${t.message}")
                 }
@@ -234,78 +291,130 @@ class DnsVpnService : VpnService() {
         }.apply { start() }
     }
 
-    private fun handlePacket(buf: ByteArray, n: Int, input: FileInputStream, output: FileOutputStream) {
-        if (n < 28) return
-        val meta = DnsPacket.meta(buf, n) ?: return
-        val ipLen = meta.ipLen
-        if (Log.isLoggable(TAG, Log.VERBOSE)) {
-            val hex = buf.copyOfRange(0, minOf(n, 48)).joinToString("") { String.format("%02x", it) }
-            Log.v(TAG, "pkt n=$n v=${meta.ver} proto=${meta.proto} dst=${DnsPacket.dstPort(buf, ipLen)} hex=$hex")
-        }
-        if (meta.ver == 4 && DnsPacket.isFragment(buf, ipLen)) return
-        val dstPort = DnsPacket.dstPort(buf, ipLen)
-        if (meta.proto != DnsPacket.PROTO_UDP || dstPort != DnsPacket.DNS_PORT) {
-            // DoT (853), DoH/QUIC (443) and anything else sent to a routed
-            // resolver is dropped here, which forces encrypted-DNS clients
-            // back to the plaintext resolver path we filter.
-            if (Log.isLoggable(TAG, Log.VERBOSE)) Log.v(TAG, "drop proto=${meta.proto} port=$dstPort")
-            return
-        }
-
-        val packetEnd = DnsPacket.udpPacketEnd(buf, n, ipLen, meta.ver) ?: return
-        val q = DnsPacket.readQuestion(buf, ipLen, packetEnd)
-        if (q == null) {
-            if (Log.isLoggable(TAG, Log.DEBUG)) {
-                val dnsHex = buf.copyOfRange(ipLen + 8, minOf(n, ipLen + 60))
-                    .joinToString("") { String.format("%02x", it) }
-                Log.d(TAG, "questerr dns=$dnsHex")
-            }
-            return
-        }
-        val blocked = Blocked.domainBlocked(q.name)
-        if (blocked) {
-            val reply = DnsPacket.nxdomainReply(buf, ipLen, meta.ver, q)
-            output.write(reply)
-            output.flush()
-            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "blocked ${q.name}")
-            return
-        }
-
-        val socket = upstreamSocket ?: return
-        val payload = buf.copyOfRange(ipLen + 8, packetEnd)
-        try {
-            synchronized(socket) {
-                socket.send(DatagramPacket(payload, payload.size, upstream))
-                val recv = ByteArray(payload.size + 512)
-                val packet = DatagramPacket(recv, recv.size)
-                socket.receive(packet)
-                val reply = DnsPacket.forwardReply(buf, ipLen, meta.ver, packet.data.copyOf(packet.length))
-                output.write(reply)
+    private fun writeToTun(output: FileOutputStream, packet: ByteArray) {
+        if (packet.isEmpty() || !running) return
+        synchronized(outputLock) {
+            if (!running) return
+            try {
+                output.write(packet)
                 output.flush()
+            } catch (e: Exception) {
+                if (running && Log.isLoggable(TAG, Log.DEBUG)) {
+                    Log.d(TAG, "tun write failed: ${e.message}")
+                }
             }
-            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "forwarded ${q.name}")
-        } catch (e: Exception) {
-            val reply = DnsPacket.nxdomainReply(buf, ipLen, meta.ver, q)
-            output.write(reply)
-            output.flush()
-            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "timeout ${q.name}: ${e.message}")
         }
     }
 
+    private fun handlePacket(buf: ByteArray, n: Int, output: FileOutputStream) {
+        val prefs = prefs()
+        val filterActive = Blocked.shouldFilterDnsNow(prefs)
+        val domains = if (filterActive) Blocked.customDomains(prefs) else emptySet()
+        when (val action = DnsFilter.inspect(buf, n, filterActive, domains)) {
+            DnsAction.Drop -> return
+            is DnsAction.Reply -> {
+                writeToTun(output, action.packet)
+                if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "blocked ${action.domain}")
+            }
+            // Copy the request packet synchronously: the reader thread reuses `buf`.
+            is DnsAction.Forward -> forwardQuery(buf.copyOf(n), action, output)
+        }
+    }
+
+    private fun forwardQuery(request: ByteArray, action: DnsAction.Forward, output: FileOutputStream) {
+        val exec = executor ?: return
+        val targets = upstreams.take(3)
+        if (targets.isEmpty()) {
+            writeToTun(
+                output,
+                DnsFilter.servfailReply(request, action.ipLen, action.ver, action.question)
+            )
+            return
+        }
+        try {
+            exec.execute {
+                if (!running) return@execute
+                var socket: DatagramSocket? = null
+                var answered = false
+                try {
+                    val s = DatagramSocket()
+                    socket = s
+                    if (!protect(s)) {
+                        Log.w(TAG, "protect() returned false for upstream socket")
+                    }
+                    s.soTimeout = 250
+                    for (target in targets) {
+                        if (!running) break
+                        try {
+                            s.send(DatagramPacket(action.payload, action.payload.size, target))
+                        } catch (e: Exception) {
+                            if (Log.isLoggable(TAG, Log.DEBUG)) {
+                                Log.d(TAG, "send to ${target.address.hostAddress} failed: ${e.message}")
+                            }
+                        }
+                    }
+                    val targetAddresses = targets.mapTo(HashSet()) { it.address }
+                    val deadline = SystemClock.elapsedRealtime() + 2500L
+                    while (running && SystemClock.elapsedRealtime() < deadline) {
+                        val remaining = deadline - SystemClock.elapsedRealtime()
+                        if (remaining <= 0L) break
+                        s.soTimeout = minOf(250L, remaining).toInt().coerceAtLeast(1)
+                        val recv = ByteArray(8192)
+                        val packet = DatagramPacket(recv, recv.size)
+                        try {
+                            s.receive(packet)
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (packet.port != DnsFilter.DNS_PORT) continue
+                        if (packet.address !in targetAddresses) continue
+                        val data = packet.data.copyOf(packet.length)
+                        if (DnsFilter.isMatchingReply(action.payload, data, action.question.section)) {
+                            val reply = DnsFilter.forwardReply(request, action.ipLen, action.ver, data)
+                            writeToTun(output, reply)
+                            if (Log.isLoggable(TAG, Log.DEBUG)) {
+                                Log.d(TAG, "forwarded ${action.domain} via ${packet.address.hostAddress}")
+                            }
+                            answered = true
+                            break
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (running && Log.isLoggable(TAG, Log.DEBUG)) {
+                        Log.d(TAG, "forward ${action.domain} error: ${e.message}")
+                    }
+                } finally {
+                    try {
+                        socket?.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (!answered && running) {
+                    // Return SERVFAIL on upstream timeout/failure so clients don't hang.
+                    writeToTun(
+                        output,
+                        DnsFilter.servfailReply(request, action.ipLen, action.ver, action.question)
+                    )
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Executor is shutting down during teardown; drop quietly.
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun resolverAddresses(): List<InetAddress> {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val out = LinkedHashSet<InetAddress>()
-        fun isUnderlay(network: Network): Boolean {
-            return try {
-                val caps = cm.getNetworkCapabilities(network) ?: return false
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            } catch (_: Exception) { false }
+        fun isUnderlay(network: Network): Boolean = try {
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (_: Exception) {
+            false
         }
-
-        // Never select this tunnel (or another VPN) as the upstream DNS path.
-        // Prefer the active physical network, then retain other physical
-        // resolvers as routes for clients that advertise them.
         try {
             cm.activeNetwork?.takeIf(::isUnderlay)?.let { active ->
                 cm.getLinkProperties(active)?.dnsServers?.let { out.addAll(it) }
@@ -322,37 +431,35 @@ class DnsVpnService : VpnService() {
         return out.toList()
     }
 
-    private fun upstreamAddress(): String = upstream?.address?.hostAddress ?: "none"
-
+    private fun requestTileUpdate() {
+        runCatching {
+            TileService.requestListeningState(this, ComponentName(this, DnsTileService::class.java))
+        }
+    }
 
     private fun prefs() =
-        getSharedPreferences(BootReceiver.PREFS, Context.MODE_PRIVATE)
+        getSharedPreferences(Blocked.PREFS_NAME, Context.MODE_PRIVATE)
 
     private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.vpn_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.vpn_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
     private fun buildNotification(): Notification {
         val content = Intent(this, MainActivity::class.java)
-        val pi = PendingIntent.getActivity(
-            this, 0, content,
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
+        val pi = PendingIntent.getActivity(this, 0, content, PendingIntent.FLAG_IMMUTABLE)
+        val subtitle = if (Blocked.dnsFollowSchedule(prefs())) {
+            "Following focus schedule"
         } else {
-            Notification.Builder(this)
+            "Always filtering listed domains"
         }
-        return builder
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.vpn_channel_name))
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.vpn_channel_name))
+            .setContentText(subtitle)
             .setContentIntent(pi)
             .setSmallIcon(android.R.drawable.ic_secure)
             .build()
@@ -363,8 +470,8 @@ class DnsVpnService : VpnService() {
         private const val CHANNEL_ID = "guardrail_vpn"
         const val ACTION_STOP = "dev.fidelco.guardrail.STOP_VPN"
 
-        // Routed so apps that hardcode a public resolver (and the DoH/DoT
-        // endpoints, which share these addresses) cannot bypass the filter.
+        private val PUBLIC_FALLBACK_RESOLVERS = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")
+
         private val PUBLIC_RESOLVERS = listOf(
             "8.8.8.8", "8.8.4.4",
             "1.1.1.1", "1.0.0.1",
@@ -374,8 +481,19 @@ class DnsVpnService : VpnService() {
             "2606:4700:4700::1111", "2606:4700:4700::1001",
             "2620:fe::fe", "2620:fe::9"
         )
+
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        fun isActive(context: Context): Boolean {
+            if (isRunning) return true
+            return try {
+                context.getSharedPreferences(Blocked.PREFS_NAME, Context.MODE_PRIVATE)
+                    .getBoolean(BootReceiver.PREFS_VPN_RUNNING, false)
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }

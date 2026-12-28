@@ -4,16 +4,19 @@ import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
-import android.content.Intent
+import android.os.Build
 import android.os.Process
+import dev.fidelco.guardrail.core.RawUsageEvent
+import dev.fidelco.guardrail.core.UsageAggregator
 import java.util.Calendar
-import java.util.Locale
 
 object Usage {
 
     private const val CACHE_TTL_MS = 5_000L
+    private const val LOOKBACK_MS = 24L * 60L * 60L * 1_000L
 
     private val SYSTEM_EXCLUDE = setOf(
+        "android",
         "com.android.systemui",
         "com.android.settings",
         "com.android.launcher3",
@@ -22,21 +25,35 @@ object Usage {
         "com.google.android.captiveportallogin"
     )
 
+    private val cacheLock = Any()
+    private var cacheDayStart = 0L
     private var cacheTime = 0L
     private var cacheResult: Map<String, Long>? = null
 
     fun invalidate() {
-        cacheResult = null
-        cacheTime = 0L
+        synchronized(cacheLock) {
+            cacheResult = null
+            cacheTime = 0L
+            cacheDayStart = 0L
+        }
     }
 
+    @Suppress("DEPRECATION")
     fun hasAccess(ctx: Context): Boolean {
         val appOps = ctx.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-        val mode = appOps.checkOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS,
-            Process.myUid(),
-            ctx.packageName
-        )
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                ctx.packageName
+            )
+        } else {
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                ctx.packageName
+            )
+        }
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
@@ -48,46 +65,51 @@ object Usage {
         timeInMillis
     }
 
+    @Suppress("DEPRECATION")
     fun todayPerApp(ctx: Context): Map<String, Long> {
         if (!hasAccess(ctx)) return emptyMap()
         val now = System.currentTimeMillis()
-        if (now - cacheTime < CACHE_TTL_MS) return cacheResult ?: emptyMap()
+        val dayStart = todayBegin()
+        synchronized(cacheLock) {
+            if (cacheDayStart == dayStart && now - cacheTime < CACHE_TTL_MS && cacheResult != null) {
+                return cacheResult!!
+            }
+        }
         val excluded = excluded(ctx)
-        val usage = HashMap<String, Long>()
-        val sessions = HashMap<String, Long>()
-        try {
+        return try {
             val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val end = System.currentTimeMillis()
-            val events = usm.queryEvents(todayBegin(), end)
+            val queryStart = dayStart - LOOKBACK_MS
+            val events = usm.queryEvents(queryStart, now)
+            val raw = ArrayList<RawUsageEvent>()
             val e = UsageEvents.Event()
             while (events.hasNextEvent()) {
                 events.getNextEvent(e)
                 val pkg = e.packageName ?: continue
                 if (pkg in excluded) continue
-                when (e.eventType) {
-                    UsageEvents.Event.ACTIVITY_RESUMED,
-                    UsageEvents.Event.MOVE_TO_FOREGROUND ->
-                        if (sessions[pkg] == null) sessions[pkg] = e.timeStamp
-
-                    UsageEvents.Event.ACTIVITY_PAUSED,
-                    UsageEvents.Event.ACTIVITY_STOPPED,
-                    UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                        val start = sessions.remove(pkg) ?: continue
-                        val delta = e.timeStamp - start
-                        if (delta > 0) usage.merge(pkg, delta, Long::plus)
+                val isFg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    when (e.eventType) {
+                        UsageEvents.Event.ACTIVITY_RESUMED -> true
+                        UsageEvents.Event.ACTIVITY_PAUSED -> false
+                        else -> continue
+                    }
+                } else {
+                    when (e.eventType) {
+                        UsageEvents.Event.MOVE_TO_FOREGROUND -> true
+                        UsageEvents.Event.MOVE_TO_BACKGROUND -> false
+                        else -> continue
                     }
                 }
+                raw.add(RawUsageEvent(pkg, e.className, e.timeStamp, isFg))
             }
-            val end2 = System.currentTimeMillis()
-            sessions.forEach { (pkg, start) ->
-                val delta = end2 - start
-                if (delta > 0) usage.merge(pkg, delta, Long::plus)
+            val result = UsageAggregator.aggregate(raw, dayStart, now, excluded)
+            synchronized(cacheLock) {
+                cacheResult = result
+                cacheTime = now
+                cacheDayStart = dayStart
             }
-            cacheResult = usage
-            cacheTime = end2
-            return usage
-        } catch (e: Exception) {
-            return emptyMap()
+            result
+        } catch (_: Exception) {
+            emptyMap()
         }
     }
 
@@ -95,14 +117,8 @@ object Usage {
         val out = HashSet<String>()
         out.add(ctx.packageName)
         out.addAll(SYSTEM_EXCLUDE)
-        try {
-            val home = ctx.packageManager.resolveActivity(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
-                0
-            )?.activityInfo?.packageName
-            if (home != null) out.add(home)
-        } catch (e: Exception) {
-        }
+        out.addAll(AppCatalog.settingsPackages(ctx))
+        out.addAll(AppCatalog.homePackages(ctx))
         return out
     }
 
@@ -112,8 +128,5 @@ object Usage {
     fun todayTotal(ctx: Context): Long =
         todayPerApp(ctx).values.sum()
 
-    fun mmss(ms: Long): String {
-        val m = ms / 60_000
-        return if (m < 60) "${m}m" else "${m / 60}h ${String.format(Locale.getDefault(), "%02d", m % 60)}m"
-    }
+    fun mmss(ms: Long): String = UsageAggregator.formatDuration(ms)
 }

@@ -3,13 +3,19 @@ package dev.fidelco.guardrail
 import android.content.SharedPreferences
 import android.os.SystemClock
 import android.util.Log
+import dev.fidelco.guardrail.core.ClockTamperState
+import dev.fidelco.guardrail.core.EmergencyState
+import dev.fidelco.guardrail.core.FocusPolicyEngine
+import dev.fidelco.guardrail.core.TextAlignMode
+import dev.fidelco.guardrail.core.TextSizeMode
+import dev.fidelco.guardrail.core.TimeWindow
 import java.time.LocalDate
 import java.time.LocalTime
-import java.util.Locale
 
 object Blocked {
 
     private const val TAG = "Guardrail"
+    const val PREFS_NAME = "guardrail"
 
     private val defaultRestrictedApps = setOf(
         "com.google.android.youtube",
@@ -25,6 +31,40 @@ object Blocked {
     )
 
     const val KEY_RESTRICTED_APPS = "restricted_apps"
+    const val KEY_LOCKDOWN = "clock_lockdown"
+    const val KEY_LOCKDOWN_SINCE = "clock_lockdown_since"
+    const val KEY_STRICT = "strict_no_bypass"
+    const val KEY_DNS_DOMAINS = "dns_domains"
+    const val KEY_DNS_FOLLOW_SCHEDULE = "dns_follow_schedule"
+    const val KEY_DEFAULT_DELAY_SEC = "launcher_default_delay_sec"
+
+    private const val KEY_EMERG_DAY = "emerg_day"
+    private const val KEY_EMERG_LEFT = "emerg_left"
+    private const val KEY_ANCH_WALL = "clock_anchor_wall"
+    private const val KEY_ANCH_UPTIME = "clock_anchor_uptime"
+
+    // Launcher customization keys
+    private const val KEY_PINNED = "launcher_pinned"
+    private const val KEY_HIDDEN = "launcher_hidden"
+    private const val KEY_RENAME_PREFIX = "launcher_rename_"
+    private const val KEY_FOLDER_PREFIX = "launcher_folder_"
+    private const val KEY_ALIGN = "launcher_align"
+    private const val KEY_TEXT_SIZE = "launcher_text_size"
+    private const val KEY_OLED = "launcher_oled"
+    private const val KEY_SWIPE_LEFT = "launcher_swipe_left"
+    private const val KEY_SWIPE_RIGHT = "launcher_swipe_right"
+    private const val KEY_AUTO_OPEN_SEARCH = "launcher_auto_open"
+    private const val KEY_SHOW_USAGE_HOME = "launcher_show_usage"
+    private const val KEY_DELAY_PREFIX = "delay_"
+
+    val START_HOUR = FocusPolicyEngine.START_HOUR
+    val END_HOUR = FocusPolicyEngine.END_HOUR
+    val EMERGENCY_DAILY = FocusPolicyEngine.EMERGENCY_DAILY
+    val EMERGENCY_GRACE_MS = FocusPolicyEngine.EMERGENCY_GRACE_MS
+    val CLOCK_TAMPER_MS = FocusPolicyEngine.CLOCK_TAMPER_MS
+
+    val domains: Set<String>
+        get() = FocusPolicyEngine.DEFAULT_DOMAINS
 
     fun restrictedApps(prefs: SharedPreferences): Set<String> =
         prefs.getStringSet(KEY_RESTRICTED_APPS, null)?.toSet() ?: defaultRestrictedApps
@@ -39,67 +79,50 @@ object Blocked {
         prefs.edit().putStringSet(KEY_RESTRICTED_APPS, packages.toSet()).apply()
     }
 
-    val domains = setOf(
-        "youtube.com", "m.youtube.com", "youtu.be",
-        "pornhub.com", "xvideos.com", "xnxx.com",
-        "facebook.com", "instagram.com", "tiktok.com",
-        "reddit.com", "twitter.com", "x.com",
-        "netflix.com", "twitch.tv", "snapchat.com"
-    )
+    fun customDomains(prefs: SharedPreferences): Set<String> {
+        val raw = prefs.getString(KEY_DNS_DOMAINS, null) ?: return FocusPolicyEngine.DEFAULT_DOMAINS
+        val parsed = FocusPolicyEngine.parseDomainList(raw)
+        return parsed.ifEmpty { emptySet() }
+    }
 
-    const val START_HOUR = 7
-    const val END_HOUR = 19
+    fun setCustomDomains(prefs: SharedPreferences, domains: Set<String>) {
+        prefs.edit().putString(KEY_DNS_DOMAINS, FocusPolicyEngine.serializeDomainList(domains)).apply()
+    }
 
-    private val DISPLAY_NAMES = mapOf(
-        "com.google.android.youtube" to "YouTube",
-        "com.zhiliaoapp.musically" to "TikTok",
-        "com.instagram.android" to "Instagram",
-        "com.facebook.katana" to "Facebook",
-        "com.twitter.android" to "X (Twitter)",
-        "com.reddit.frontpage" to "Reddit",
-        "com.netflix.mediaclient" to "Netflix",
-        "tv.twitch.android.app" to "Twitch",
-        "com.snapchat.android" to "Snapchat",
-        "com.pinterest" to "Pinterest"
-    )
+    fun resetDomainsToDefault(prefs: SharedPreferences) {
+        prefs.edit().remove(KEY_DNS_DOMAINS).apply()
+    }
 
-    fun displayName(pkg: String): String = DISPLAY_NAMES[pkg] ?: pkg
+    fun dnsFollowSchedule(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_DNS_FOLLOW_SCHEDULE, false)
 
-    private const val WIN_DEFAULT = ""
-    private const val WIN_OFF = "OFF"
+    fun setDnsFollowSchedule(prefs: SharedPreferences, follow: Boolean) {
+        prefs.edit().putBoolean(KEY_DNS_FOLLOW_SCHEDULE, follow).apply()
+    }
 
-    data class Window(val start: Int, val end: Int)
+    fun shouldFilterDnsNow(prefs: SharedPreferences, now: LocalTime = LocalTime.now()): Boolean {
+        if (!dnsFollowSchedule(prefs)) return true
+        if (isLockdown(prefs)) return true
+        return restrictedApps(prefs).any { windowActive(it, prefs, now) }
+    }
 
-    fun inWindow(now: LocalTime = LocalTime.now()): Boolean {
-        val m = minutes(now)
-        return m >= START_HOUR * 60 && m < END_HOUR * 60
+    fun domainBlocked(host: String, prefs: SharedPreferences? = null): Boolean {
+        val list = if (prefs != null) customDomains(prefs) else FocusPolicyEngine.DEFAULT_DOMAINS
+        return FocusPolicyEngine.domainBlocked(host, list)
     }
 
     fun windowActive(pkg: String, prefs: SharedPreferences, now: LocalTime = LocalTime.now()): Boolean =
-        windowsFor(pkg, prefs).any { it.contains(minutes(now)) }
+        FocusPolicyEngine.isWindowActive(windowsFor(pkg, prefs), now)
 
-    fun windowsFor(pkg: String, prefs: SharedPreferences): List<Window> {
-        val raw = prefs.getString(keyWin(pkg), WIN_DEFAULT) ?: WIN_DEFAULT
-        return when (raw) {
-            WIN_DEFAULT -> listOf(Window(START_HOUR * 60, END_HOUR * 60))
-            WIN_OFF -> emptyList()
-            else -> raw.split(",").mapNotNull { spec ->
-                val parts = spec.split("-")
-                val s = parts.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
-                val e = parts.getOrNull(1)?.toIntOrNull() ?: return@mapNotNull null
-                if (e == s) null else Window(s, e)
-            }
-        }
+    fun windowsFor(pkg: String, prefs: SharedPreferences): List<TimeWindow> =
+        FocusPolicyEngine.parseWindows(prefs.getString(keyWin(pkg), FocusPolicyEngine.WIN_DEFAULT))
+
+    fun setCustomWindows(pkg: String, prefs: SharedPreferences, windows: List<TimeWindow>) {
+        prefs.edit().putString(keyWin(pkg), FocusPolicyEngine.serializeWindows(windows)).apply()
     }
 
-    fun setCustomWindows(pkg: String, prefs: SharedPreferences, windows: List<Window>) {
-        val value = when {
-            windows.isEmpty() -> WIN_OFF
-            windows == listOf(Window(START_HOUR * 60, END_HOUR * 60)) -> WIN_DEFAULT
-            else -> windows.distinct().filter { it.end != it.start }.joinToString(",") { "${it.start}-${it.end}" }
-        }
-        prefs.edit().putString(keyWin(pkg), value).apply()
-    }
+    fun describeWindow(pkg: String, prefs: SharedPreferences): String =
+        FocusPolicyEngine.describeWindows(windowsFor(pkg, prefs))
 
     fun limitMinutes(pkg: String, prefs: SharedPreferences): Int =
         prefs.getInt(keyLimit(pkg), 0)
@@ -108,134 +131,212 @@ object Blocked {
         prefs.edit().putInt(keyLimit(pkg), minutes.coerceIn(0, 1440)).apply()
     }
 
-    const val EMERGENCY_DAILY = 3
-    const val EMERGENCY_GRACE_MS = 120_000L
+    fun mindfulDelaySeconds(pkg: String, prefs: SharedPreferences): Int {
+        val perApp = prefs.getInt(KEY_DELAY_PREFIX + pkg, -1)
+        return if (perApp >= 0) perApp else defaultMindfulDelaySeconds(prefs)
+    }
+
+    fun setMindfulDelaySeconds(pkg: String, prefs: SharedPreferences, seconds: Int) {
+        prefs.edit().putInt(KEY_DELAY_PREFIX + pkg, seconds.coerceIn(0, 60)).apply()
+    }
+
+    fun clearMindfulDelayOverride(pkg: String, prefs: SharedPreferences) {
+        prefs.edit().remove(KEY_DELAY_PREFIX + pkg).apply()
+    }
+
+    fun hasMindfulDelayOverride(pkg: String, prefs: SharedPreferences): Boolean =
+        prefs.contains(KEY_DELAY_PREFIX + pkg)
+
+    fun defaultMindfulDelaySeconds(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_DEFAULT_DELAY_SEC, 0)
+
+    fun setDefaultMindfulDelaySeconds(prefs: SharedPreferences, seconds: Int) {
+        prefs.edit().putInt(KEY_DEFAULT_DELAY_SEC, seconds.coerceIn(0, 60)).apply()
+    }
 
     fun emergenciesLeft(prefs: SharedPreferences): Int {
-        val today = LocalDate.now().toString()
-        val savedDay = prefs.getString(KEY_EMERG_DAY, null)
-        val savedDate = savedDay?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-        if (savedDate == null) {
+        val today = LocalDate.now()
+        val prev = EmergencyState(
+            savedDay = prefs.getString(KEY_EMERG_DAY, null),
+            left = prefs.getInt(KEY_EMERG_LEFT, FocusPolicyEngine.EMERGENCY_DAILY)
+        )
+        val next = FocusPolicyEngine.reconcileEmergencies(prev, today)
+        if (next != prev) {
             prefs.edit()
-                .putString(KEY_EMERG_DAY, today)
-                .putInt(KEY_EMERG_LEFT, EMERGENCY_DAILY)
-                .apply()
-        } else if (LocalDate.now().isAfter(savedDate)) {
-            // Moving the time zone or clock backwards must not refill the daily
-            // emergency budget. A backwards local-date shift keeps the current
-            // budget until the calendar catches up with the last reset date.
-            prefs.edit()
-                .putString(KEY_EMERG_DAY, today)
-                .putInt(KEY_EMERG_LEFT, EMERGENCY_DAILY)
-                .apply()
+                .putString(KEY_EMERG_DAY, next.savedDay)
+                .putInt(KEY_EMERG_LEFT, next.left)
+                .commit()
         }
-        return prefs.getInt(KEY_EMERG_LEFT, EMERGENCY_DAILY)
+        return next.left
     }
 
     fun useEmergency(prefs: SharedPreferences): Boolean {
-        val left = emergenciesLeft(prefs)
-        if (left <= 0) return false
-        prefs.edit().putInt(KEY_EMERG_LEFT, left - 1).apply()
-        return true
+        val today = LocalDate.now()
+        val prev = EmergencyState(
+            savedDay = prefs.getString(KEY_EMERG_DAY, null),
+            left = prefs.getInt(KEY_EMERG_LEFT, FocusPolicyEngine.EMERGENCY_DAILY)
+        )
+        val (next, granted) = FocusPolicyEngine.consumeEmergency(prev, today)
+        prefs.edit()
+            .putString(KEY_EMERG_DAY, next.savedDay)
+            .putInt(KEY_EMERG_LEFT, next.left)
+            .commit()
+        return granted
     }
 
     fun strictBypass(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_STRICT, false)
 
     fun setStrictBypass(prefs: SharedPreferences, strict: Boolean) {
-        prefs.edit().putBoolean(KEY_STRICT, strict).apply()
-    }
-
-    private const val KEY_EMERG_DAY = "emerg_day"
-    private const val KEY_EMERG_LEFT = "emerg_left"
-    private const val KEY_STRICT = "strict_no_bypass"
-
-    fun describeWindow(pkg: String, prefs: SharedPreferences): String {
-        val wins = windowsFor(pkg, prefs)
-        return when {
-            wins.isEmpty() -> "disabled"
-            wins == listOf(Window(START_HOUR * 60, END_HOUR * 60)) -> "every day 7:00–19:00"
-            else -> wins.joinToString(", ") { w ->
-                val start = LocalTime.MIN.plusMinutes(w.start.toLong())
-                val end = LocalTime.MIN.plusMinutes(w.end.toLong())
-                "${hhmm(start)}–${hhmm(end)}"
-            }
-        }
-    }
-
-    private fun hhmm(t: LocalTime): String =
-        String.format(Locale.getDefault(), "%02d:%02d", t.hour, t.minute).replaceFirst(Regex("^0"), "")
-
-    private fun minutes(t: LocalTime): Int = t.hour * 60 + t.minute
-
-    private fun Window.contains(m: Int): Boolean =
-        if (end > start) m >= start && m < end else m >= start || m < end
-
-    private fun keyWin(pkg: String) = "win_$pkg"
-    private fun keyLimit(pkg: String) = "limit_$pkg"
-
-    fun domainBlocked(host: String): Boolean {
-        val h = host.lowercase().trimEnd('.')
-        return domains.any { h == it || h.endsWith(".$it") }
+        prefs.edit().putBoolean(KEY_STRICT, strict).commit()
     }
 
     // ---- Clock tamper guard ----
-    // An anchor (wall clock vs. elapsedRealtime) is stored on every clean check.
-    // If the wall clock jumps more than CLOCK_TAMPER_MS relative to the uptime
-    // clock since the last clean sample, the device is put into lockdown.
-    private const val KEY_ANCH_WALL = "clock_anchor_wall"
-    private const val KEY_ANCH_UPTIME = "clock_anchor_uptime"
-    private const val KEY_LOCKDOWN = "clock_lockdown"
-
-    // 90s: wide enough for NTP nudges, small enough to catch a manual time set.
-    const val CLOCK_TAMPER_MS = 90_000L
 
     fun isLockdown(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_LOCKDOWN, false)
+
+    fun lockdownSinceMs(prefs: SharedPreferences): Long? =
+        if (prefs.contains(KEY_LOCKDOWN_SINCE)) prefs.getLong(KEY_LOCKDOWN_SINCE, 0L) else null
+
+    fun manualClearCooldownRemainingMs(prefs: SharedPreferences, nowWall: Long = System.currentTimeMillis()): Long =
+        FocusPolicyEngine.manualClearCooldownRemainingMs(lockdownSinceMs(prefs), nowWall)
 
     fun checkClockTamper(
         prefs: SharedPreferences,
         nowWall: Long = System.currentTimeMillis(),
         nowUptime: Long = SystemClock.elapsedRealtime()
     ): Boolean {
-        val wall = prefs.getLong(KEY_ANCH_WALL, Long.MIN_VALUE)
-        val up = prefs.getLong(KEY_ANCH_UPTIME, Long.MIN_VALUE)
-
-        if (wall == Long.MIN_VALUE) {
-            prefs.edit().putLong(KEY_ANCH_WALL, nowWall).putLong(KEY_ANCH_UPTIME, nowUptime).apply()
-            return false
-        }
-
-        if (up > nowUptime) {
-            // elapsedRealtime reset → device rebooted. Re-anchor; a reboot is not
-            // itself proof of tampering, but it must not silently clear a lockdown.
-            prefs.edit().putLong(KEY_ANCH_WALL, nowWall).putLong(KEY_ANCH_UPTIME, nowUptime).apply()
-            return prefs.getBoolean(KEY_LOCKDOWN, false)
-        }
-
-        val expected = wall + (nowUptime - up)
-        val drifted = nowWall - expected
-        if (kotlin.math.abs(drifted) > CLOCK_TAMPER_MS) {
-            if (!prefs.getBoolean(KEY_LOCKDOWN, false)) {
-                prefs.edit().putBoolean(KEY_LOCKDOWN, true).apply()
-                Log.w(TAG, "clock tamper detected: wall=$nowWall expected=$expected")
+        val prev = ClockTamperState(
+            anchorWall = if (prefs.contains(KEY_ANCH_WALL)) prefs.getLong(KEY_ANCH_WALL, 0L) else null,
+            anchorUptime = if (prefs.contains(KEY_ANCH_UPTIME)) prefs.getLong(KEY_ANCH_UPTIME, 0L) else null,
+            lockdown = prefs.getBoolean(KEY_LOCKDOWN, false),
+            lockdownSinceMs = lockdownSinceMs(prefs)
+        )
+        val next = FocusPolicyEngine.evaluateClockTamper(prev, nowWall, nowUptime)
+        if (next != prev) {
+            val editor = prefs.edit().putBoolean(KEY_LOCKDOWN, next.lockdown)
+            if (next.anchorWall != null) editor.putLong(KEY_ANCH_WALL, next.anchorWall) else editor.remove(KEY_ANCH_WALL)
+            if (next.anchorUptime != null) editor.putLong(KEY_ANCH_UPTIME, next.anchorUptime) else editor.remove(KEY_ANCH_UPTIME)
+            if (next.lockdownSinceMs != null) editor.putLong(KEY_LOCKDOWN_SINCE, next.lockdownSinceMs) else editor.remove(KEY_LOCKDOWN_SINCE)
+            if (next.lockdown != prev.lockdown) {
+                editor.commit()
+                if (next.lockdown) Log.w(TAG, "clock tamper detected: wall=$nowWall")
+                else Log.i(TAG, "clock back in sync; lockdown cleared")
+            } else {
+                editor.apply()
             }
-            return true
         }
-
-        if (prefs.getBoolean(KEY_LOCKDOWN, false)) {
-            prefs.edit().putBoolean(KEY_LOCKDOWN, false).apply()
-            Log.i(TAG, "clock back in sync; lockdown cleared")
-        }
-        prefs.edit().putLong(KEY_ANCH_WALL, nowWall).putLong(KEY_ANCH_UPTIME, nowUptime).apply()
-        return false
+        return next.lockdown
     }
 
-    fun clearLockdown(prefs: SharedPreferences) {
+    fun clearLockdown(prefs: SharedPreferences, force: Boolean = false): Boolean {
+        if (!force && manualClearCooldownRemainingMs(prefs) > 0L) return false
         prefs.edit()
             .putBoolean(KEY_LOCKDOWN, false)
+            .remove(KEY_LOCKDOWN_SINCE)
             .remove(KEY_ANCH_WALL)
             .remove(KEY_ANCH_UPTIME)
-            .apply()
+            .commit()
+        return true
     }
+
+    // ---- Launcher state ----
+
+    fun pinnedApps(prefs: SharedPreferences): List<String>? {
+        val raw = prefs.getString(KEY_PINNED, null) ?: return null
+        return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setPinnedApps(prefs: SharedPreferences, packages: List<String>) {
+        prefs.edit().putString(KEY_PINNED, packages.distinct().joinToString(",")).apply()
+    }
+
+    fun hiddenApps(prefs: SharedPreferences): Set<String> =
+        prefs.getStringSet(KEY_HIDDEN, emptySet())?.toSet() ?: emptySet()
+
+    fun setHidden(prefs: SharedPreferences, pkg: String, hidden: Boolean) {
+        val next = hiddenApps(prefs).toMutableSet()
+        if (hidden) next.add(pkg) else next.remove(pkg)
+        prefs.edit().putStringSet(KEY_HIDDEN, next).apply()
+    }
+
+    fun customLabel(prefs: SharedPreferences, pkg: String): String? =
+        prefs.getString(KEY_RENAME_PREFIX + pkg, null)?.takeIf { it.isNotBlank() }
+
+    fun setCustomLabel(prefs: SharedPreferences, pkg: String, label: String?) {
+        val trimmed = label?.trim().orEmpty()
+        if (trimmed.isEmpty()) prefs.edit().remove(KEY_RENAME_PREFIX + pkg).apply()
+        else prefs.edit().putString(KEY_RENAME_PREFIX + pkg, trimmed).apply()
+    }
+
+    fun folderFor(prefs: SharedPreferences, pkg: String): String? =
+        prefs.getString(KEY_FOLDER_PREFIX + pkg, null)?.takeIf { it.isNotBlank() }
+
+    fun setFolderFor(prefs: SharedPreferences, pkg: String, folder: String?) {
+        val trimmed = folder?.trim().orEmpty()
+        if (trimmed.isEmpty()) prefs.edit().remove(KEY_FOLDER_PREFIX + pkg).apply()
+        else prefs.edit().putString(KEY_FOLDER_PREFIX + pkg, trimmed).apply()
+    }
+
+    fun allFolders(prefs: SharedPreferences): List<String> =
+        prefs.all.entries
+            .filter { it.key.startsWith(KEY_FOLDER_PREFIX) }
+            .mapNotNull { (it.value as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .distinct()
+            .sortedBy { it.lowercase() }
+
+    fun textAlign(prefs: SharedPreferences): TextAlignMode =
+        TextAlignMode.fromCode(prefs.getString(KEY_ALIGN, null))
+
+    fun setTextAlign(prefs: SharedPreferences, mode: TextAlignMode) {
+        prefs.edit().putString(KEY_ALIGN, mode.code).apply()
+    }
+
+    fun textSize(prefs: SharedPreferences): TextSizeMode =
+        TextSizeMode.fromCode(prefs.getString(KEY_TEXT_SIZE, null))
+
+    fun setTextSize(prefs: SharedPreferences, mode: TextSizeMode) {
+        prefs.edit().putString(KEY_TEXT_SIZE, mode.code).apply()
+    }
+
+    fun oledBlack(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_OLED, false)
+
+    fun setOledBlack(prefs: SharedPreferences, oled: Boolean) {
+        prefs.edit().putBoolean(KEY_OLED, oled).apply()
+    }
+
+    fun swipeLeftApp(prefs: SharedPreferences): String? =
+        prefs.getString(KEY_SWIPE_LEFT, null)?.takeIf { it.isNotBlank() }
+
+    fun setSwipeLeftApp(prefs: SharedPreferences, pkg: String?) {
+        if (pkg.isNullOrBlank()) prefs.edit().remove(KEY_SWIPE_LEFT).apply()
+        else prefs.edit().putString(KEY_SWIPE_LEFT, pkg).apply()
+    }
+
+    fun swipeRightApp(prefs: SharedPreferences): String? =
+        prefs.getString(KEY_SWIPE_RIGHT, null)?.takeIf { it.isNotBlank() }
+
+    fun setSwipeRightApp(prefs: SharedPreferences, pkg: String?) {
+        if (pkg.isNullOrBlank()) prefs.edit().remove(KEY_SWIPE_RIGHT).apply()
+        else prefs.edit().putString(KEY_SWIPE_RIGHT, pkg).apply()
+    }
+
+    fun autoOpenSearch(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_AUTO_OPEN_SEARCH, false)
+
+    fun setAutoOpenSearch(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_OPEN_SEARCH, enabled).apply()
+    }
+
+    fun showUsageOnHome(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_SHOW_USAGE_HOME, true)
+
+    fun setShowUsageOnHome(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_USAGE_HOME, enabled).apply()
+    }
+
+    private fun keyWin(pkg: String) = "win_$pkg"
+    private fun keyLimit(pkg: String) = "limit_$pkg"
 }

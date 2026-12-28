@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import dev.fidelco.guardrail.core.FocusPolicyEngine
 import java.time.LocalDateTime
 import java.time.ZoneId
 
@@ -14,33 +15,44 @@ object FocusScheduler {
 
     private const val CHANNEL = "focus"
     private const val REQ_REFRESH = 1
+    private const val NOTIF_ID = 2
 
     fun schedule(ctx: Context) {
         ensureChannel(ctx)
         val now = LocalDateTime.now()
+        val prefs = ctx.getSharedPreferences(Blocked.PREFS_NAME, Context.MODE_PRIVATE)
+        val apps = Blocked.restrictedApps(prefs)
+        val next = FocusPolicyEngine.nextTransition(apps.map { Blocked.windowsFor(it, prefs) }, now)
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val next = nextTransition(ctx, now)
         if (next == null) am.cancel(alarm(ctx))
         else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, millis(next), alarm(ctx))
-        val prefs = ctx.getSharedPreferences(BootReceiver.PREFS, Context.MODE_PRIVATE)
-        val active = Blocked.restrictedApps(prefs).any { Blocked.windowActive(it, prefs, now.toLocalTime()) }
-        if (active && gateActive(ctx)) show(ctx) else cancel(ctx)
+
+        val lockdown = Blocked.isLockdown(prefs)
+        val activeWindow = apps.any { Blocked.windowActive(it, prefs, now.toLocalTime()) }
+        val enforced = gateActive(ctx) || AppCatalog.isDefaultLauncher(ctx)
+        if ((lockdown || activeWindow) && enforced) {
+            show(ctx, lockdown)
+        } else {
+            cancel(ctx)
+        }
     }
 
-    fun show(ctx: Context) {
-        if (!gateActive(ctx)) {
-            cancel(ctx)
-            return
-        }
+    fun show(ctx: Context, lockdown: Boolean = false) {
         ensureChannel(ctx)
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val content = PendingIntent.getActivity(
             ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
+        val title = if (lockdown) "Lockdown active" else "Restrictions active"
+        val text = if (lockdown) {
+            "Clock tamper detected \u00b7 tap to review"
+        } else {
+            "A scheduled app restriction is active \u00b7 tap to manage"
+        }
         val notification = Notification.Builder(ctx, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("Restrictions active")
-            .setContentText("A scheduled app restriction is active \u00b7 tap to manage")
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(title)
+            .setContentText(text)
             .setContentIntent(content)
             .setOngoing(true)
             .build()
@@ -60,25 +72,14 @@ object FocusScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-    private fun gateActive(ctx: Context): Boolean {
+    fun gateActive(ctx: Context): Boolean {
         val am = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
-        val a11y = am.getEnabledAccessibilityServiceList(
+        return am.getEnabledAccessibilityServiceList(
             android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK
         ).any {
             it.resolveInfo.serviceInfo.packageName == ctx.packageName &&
                 it.resolveInfo.serviceInfo.name == GuardrailAccessibilityService::class.java.name
         }
-        return a11y
-    }
-
-    private fun nextTransition(ctx: Context, now: LocalDateTime): LocalDateTime? {
-        val prefs = ctx.getSharedPreferences(BootReceiver.PREFS, Context.MODE_PRIVATE)
-        return Blocked.restrictedApps(prefs).flatMap { pkg ->
-            Blocked.windowsFor(pkg, prefs).flatMap { window -> listOf(window.start, window.end) }
-        }.distinct().map { minute ->
-            val target = now.toLocalDate().atStartOfDay().plusMinutes(minute.toLong())
-            if (target.isAfter(now)) target else target.plusDays(1)
-        }.minOrNull()
     }
 
     private fun millis(ldt: LocalDateTime): Long =
@@ -94,6 +95,4 @@ object FocusScheduler {
             )
         }
     }
-
-    private const val NOTIF_ID = 2
 }
