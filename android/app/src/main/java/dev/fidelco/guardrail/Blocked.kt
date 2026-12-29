@@ -6,6 +6,7 @@ import android.util.Log
 import dev.fidelco.guardrail.core.ClockTamperState
 import dev.fidelco.guardrail.core.EmergencyState
 import dev.fidelco.guardrail.core.FocusMode
+import dev.fidelco.guardrail.core.FocusModeBaseline
 import dev.fidelco.guardrail.core.FocusModes
 import dev.fidelco.guardrail.core.FocusPolicyEngine
 import dev.fidelco.guardrail.core.TextAlignMode
@@ -42,6 +43,7 @@ object Blocked {
     const val KEY_DEFAULT_DELAY_SEC = "launcher_default_delay_sec"
     private const val KEY_FOCUS_MODES = "focus_modes"
     private const val KEY_ACTIVE_MODE = "focus_active_mode"
+    private const val KEY_FOCUS_MODE_BASELINE = "focus_mode_baseline"
 
     private const val KEY_EMERG_DAY = "emerg_day"
     private const val KEY_EMERG_LEFT = "emerg_left"
@@ -141,6 +143,29 @@ object Blocked {
         prefs.edit().putString(KEY_FOCUS_MODES, FocusModes.serialize(modes)).apply()
     }
 
+    fun deleteFocusMode(prefs: SharedPreferences, id: String): Boolean {
+        val modes = focusModes(prefs)
+        if (modes.none { it.id == id }) return false
+        val wasActive = FocusModes.shouldRestoreBaselineOnDelete(activeFocusModeId(prefs), id)
+        if (wasActive) restoreFocusModeBaseline(prefs)
+        setFocusModes(prefs, modes.filterNot { it.id == id })
+        return wasActive
+    }
+
+    /** Restore the per-app schedules and restricted set from before custom modes were applied. */
+    fun restoreFocusModeBaseline(prefs: SharedPreferences) {
+        val baseline = FocusModes.parseBaseline(prefs.getString(KEY_FOCUS_MODE_BASELINE, null))
+        val editor = prefs.edit().remove(KEY_FOCUS_MODE_BASELINE).remove(KEY_ACTIVE_MODE)
+        if (baseline != null) {
+            editor.putStringSet(KEY_RESTRICTED_APPS, baseline.restrictedPackages.toMutableSet())
+            baseline.rawWindows.forEach { (pkg, raw) ->
+                val key = keyWin(pkg)
+                if (raw == null) editor.remove(key) else editor.putString(key, raw)
+            }
+        }
+        editor.apply()
+    }
+
     fun activeFocusModeId(prefs: SharedPreferences): String? =
         prefs.getString(KEY_ACTIVE_MODE, null)?.takeIf { it.isNotBlank() }
 
@@ -152,8 +177,16 @@ object Blocked {
 
     fun applyFocusMode(prefs: SharedPreferences, mode: FocusMode) {
         val restricted = restrictedApps(prefs)
+        val affected = restricted + mode.packages
+        val currentWindows = affected.associateWith { pkg ->
+            if (prefs.contains(keyWin(pkg))) prefs.getString(keyWin(pkg), "") else null
+        }
+        val baseline = FocusModes.parseBaseline(prefs.getString(KEY_FOCUS_MODE_BASELINE, null))
+            ?.let { FocusModes.extendBaseline(it, currentWindows) }
+            ?: FocusModeBaseline(restricted, currentWindows)
+        prefs.edit().putString(KEY_FOCUS_MODE_BASELINE, FocusModes.serializeBaseline(baseline)).apply()
         // Newly chosen packages must be restricted so the policy engine evaluates them.
-        val expanded = restricted + mode.packages
+        val expanded = affected
         if (expanded != restricted) setRestrictedApps(prefs, expanded)
         val editor = prefs.edit()
         FocusModes.windowsForMode(mode, expanded).forEach { (pkg, windows) ->

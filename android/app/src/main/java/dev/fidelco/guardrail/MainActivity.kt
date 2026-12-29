@@ -813,7 +813,7 @@ class MainActivity : Activity() {
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         FocusPreset.entries.forEach { preset ->
             actions += "${preset.title} \u2014 ${preset.subtitle}" to {
-                Blocked.setActiveFocusModeId(prefs, null)
+                Blocked.restoreFocusModeBaseline(prefs)
                 Blocked.restrictedApps(prefs).forEach { pkg ->
                     Blocked.setCustomWindows(pkg, prefs, preset.windows)
                     if (preset.clearsLimits) Blocked.setLimitMinutes(pkg, prefs, 0)
@@ -854,8 +854,8 @@ class MainActivity : Activity() {
             .setTitle("Delete custom mode")
             .setItems(modes.map { mode -> FocusModes.describe(mode) }.toTypedArray()) { _, which ->
                 val removed = modes[which]
-                Blocked.setFocusModes(prefs, modes.filterNot { it.id == removed.id })
-                if (Blocked.activeFocusModeId(prefs) == removed.id) Blocked.setActiveFocusModeId(prefs, null)
+                Blocked.deleteFocusMode(prefs, removed.id)
+                FocusScheduler.schedule(this)
                 Toast.makeText(this, "${removed.name} deleted", Toast.LENGTH_SHORT).show()
                 refresh()
             }

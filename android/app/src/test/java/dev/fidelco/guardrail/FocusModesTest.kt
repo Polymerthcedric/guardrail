@@ -1,9 +1,11 @@
 package dev.fidelco.guardrail
 
 import dev.fidelco.guardrail.core.FocusMode
+import dev.fidelco.guardrail.core.FocusModeBaseline
 import dev.fidelco.guardrail.core.FocusModes
 import dev.fidelco.guardrail.core.FocusPolicyEngine
 import dev.fidelco.guardrail.core.TimeWindow
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,5 +56,44 @@ class FocusModesTest {
             ))
         )
         assertTrue(FocusPolicyEngine.isWindowActive(map.getValue("com.a"), java.time.LocalTime.of(12, 0)))
+    }
+
+    @Test
+    fun baselineRoundTripPreservesMissingDefaultOffAndCustomWindows() {
+        val baseline = FocusModeBaseline(
+            restrictedPackages = setOf("com.social", "com.video"),
+            rawWindows = mapOf(
+                "com.social" to "420-1140",
+                "com.video" to "OFF",
+                "com.notes" to null,
+                "com.browser" to ""
+            )
+        )
+
+        assertEquals(baseline, FocusModes.parseBaseline(FocusModes.serializeBaseline(baseline)))
+    }
+
+    @Test
+    fun extendedBaselineKeepsOriginalWindowsAndCapturesNewPackages() {
+        val original = FocusModeBaseline(
+            restrictedPackages = setOf("com.social"),
+            rawWindows = mapOf("com.social" to "420-1140")
+        )
+        val extended = FocusModes.extendBaseline(
+            original,
+            mapOf("com.social" to "OFF", "com.newapp" to null)
+        )
+
+        assertEquals("420-1140", extended.rawWindows["com.social"])
+        assertTrue(extended.rawWindows.containsKey("com.newapp"))
+        assertEquals(null, extended.rawWindows["com.newapp"])
+        assertEquals(original.restrictedPackages, extended.restrictedPackages)
+    }
+
+    @Test
+    fun onlyDeletingTheActiveModeRestoresItsBaseline() {
+        assertTrue(FocusModes.shouldRestoreBaselineOnDelete("m1", "m1"))
+        assertFalse(FocusModes.shouldRestoreBaselineOnDelete("m1", "m2"))
+        assertFalse(FocusModes.shouldRestoreBaselineOnDelete(null, "m1"))
     }
 }

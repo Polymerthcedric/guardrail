@@ -17,6 +17,12 @@ data class FocusMode(
         get() = listOf(TimeWindow(startMin, endMin))
 }
 
+/** Original launcher policy saved before the first custom focus mode is applied. */
+data class FocusModeBaseline(
+    val restrictedPackages: Set<String>,
+    val rawWindows: Map<String, String?>
+)
+
 object FocusModes {
 
     fun hhmm(minute: Int): String = "%02d:%02d".format(minute / 60, minute % 60)
@@ -54,4 +60,44 @@ object FocusModes {
         restrictedApps.associateWith { pkg ->
             if (pkg in mode.packages) mode.windows else emptyList()
         }
+
+    fun shouldRestoreBaselineOnDelete(activeModeId: String?, deletedModeId: String): Boolean =
+        activeModeId != null && activeModeId == deletedModeId
+
+    /** Compact preference-safe encoding; package names and window values contain no pipes. */
+    fun serializeBaseline(baseline: FocusModeBaseline): String = buildString {
+        append("R|")
+        append(baseline.restrictedPackages.sorted().joinToString(","))
+        baseline.rawWindows.toSortedMap().forEach { (pkg, raw) ->
+            append('\n')
+            if (raw == null) append("W|").append(pkg).append("|A")
+            else append("W|").append(pkg).append("|P|").append(raw.ifEmpty { "~" })
+        }
+    }
+
+    fun parseBaseline(raw: String?): FocusModeBaseline? {
+        if (raw.isNullOrBlank()) return null
+        val lines = raw.lineSequence().toList()
+        val header = lines.firstOrNull()?.split('|', limit = 2) ?: return null
+        if (header.size != 2 || header[0] != "R") return null
+        val restricted = header[1].split(',').filter { it.isNotBlank() }.toSet()
+        val windows = linkedMapOf<String, String?>()
+        lines.drop(1).forEach { line ->
+            val parts = line.split('|', limit = 4)
+            if (parts.size < 3 || parts[0] != "W" || parts[1].isBlank()) return@forEach
+            when {
+                parts[2] == "A" -> windows[parts[1]] = null
+                parts[2] == "P" && parts.size == 4 -> windows[parts[1]] = parts[3].takeUnless { it == "~" }.orEmpty()
+            }
+        }
+        return FocusModeBaseline(restricted, windows)
+    }
+
+    /** Add original preferences for packages first touched by later custom modes. */
+    fun extendBaseline(
+        baseline: FocusModeBaseline,
+        currentWindows: Map<String, String?>
+    ): FocusModeBaseline = baseline.copy(
+        rawWindows = baseline.rawWindows + currentWindows.filterKeys { it !in baseline.rawWindows }
+    )
 }

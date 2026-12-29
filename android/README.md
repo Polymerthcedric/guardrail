@@ -30,7 +30,7 @@ Pure-Kotlin, zero-Android-import core logic lives in `app/src/main/java/dev/fide
 
 Thin Android layer:
 
-- `HomeActivity.kt` (`CATEGORY_HOME`, `singleTask`, `FakeHomeActivity` fallback for pre-API-29 chooser) — minimalist text launcher + drawer + gestures (including double-tap Home to lock via Device Owner or `GLOBAL_ACTION_LOCK_SCREEN`) + pre-launch mindful delay/block interception.
+- `HomeActivity.kt` (`CATEGORY_HOME`, `singleTask`, `FakeHomeActivity` fallback for pre-API-29 chooser) — minimalist text launcher + translucent wallpaper-only drawer + system-format clock with a one-shot unlock reveal + gestures (including double-tap Home to lock via Device Owner or `GLOBAL_ACTION_LOCK_SCREEN`) + pre-launch mindful delay/block interception.
 - `MainActivity.kt` — Focus & Launcher settings console (status hero, 4-cell capability strip, launcher customization, DNS schedule toggle + blocklist editor, async screen time, timetable editor, presets, read-only preview).
 - `GuardrailAccessibilityService.kt` + `BlockOverlay.kt` — optional hard-guard backstop with edge-to-edge overlay insets, lockdown full-package observation (`packageNames = null`), and scoped App Info protection.
 - `DnsVpnService.kt` + `DnsTileService.kt` — `specialUse` (`vpn`) foreground service with TXID-matched UDP forwarding, multi-resolver fallback, `SERVFAIL` on timeout, and Quick Settings toggle.

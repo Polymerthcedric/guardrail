@@ -1,8 +1,10 @@
 package dev.fidelco.guardrail
 
+import android.animation.ValueAnimator
 import android.accessibilityservice.AccessibilityService
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.app.WallpaperManager
 import android.app.admin.DevicePolicyManager
 import android.app.role.RoleManager
@@ -35,6 +37,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -87,6 +90,7 @@ class HomeActivity : Activity() {
     private lateinit var hiddenToggle: TextView
     private var showHiddenInDrawer = false
     private var isResumedForAutoOpen = false
+    private var pausedUnderKeyguard = false
     private var settingSearchText = false
 
     private val autoOpenRunnable = Runnable {
@@ -140,13 +144,18 @@ class HomeActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val keyguardLocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        val justUnlocked = pausedUnderKeyguard && !keyguardLocked
+        pausedUnderKeyguard = keyguardLocked
         isResumedForAutoOpen = true
         applyTheme()
+        if (justUnlocked) animateClockAfterUnlock()
         Blocked.checkClockTamper(prefs)
         refreshAsync()
     }
 
     override fun onPause() {
+        pausedUnderKeyguard = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
         isResumedForAutoOpen = false
         cancelPendingAutoOpen()
         super.onPause()
@@ -175,6 +184,38 @@ class HomeActivity : Activity() {
         if (Blocked.oledBlack(prefs) || !Blocked.wallpaperEnabled(prefs)) bgColor()
         else Color.argb(0x78, 15, 16, 19)
 
+    /** A single native view animation on unlock; no timer or background work. */
+    private fun animateClockAfterUnlock() {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        clockView.animate().cancel()
+        dateView.animate().cancel()
+        clockView.apply {
+            alpha = 0f
+            scaleX = 0.96f
+            scaleY = 0.96f
+            translationY = ui.dp(10).toFloat()
+            animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .translationY(0f)
+                .setDuration(360L)
+                .setInterpolator(DecelerateInterpolator(1.6f))
+                .start()
+        }
+        dateView.apply {
+            alpha = 0f
+            translationY = ui.dp(6).toFloat()
+            animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay(65L)
+                .setDuration(280L)
+                .setInterpolator(DecelerateInterpolator(1.4f))
+                .start()
+        }
+    }
+
     private fun applyTheme() {
         val oled = Blocked.oledBlack(prefs)
         val bg = if (oled) Color.BLACK else Ui.C.BG
@@ -184,6 +225,10 @@ class HomeActivity : Activity() {
         drawerOverlay.setBackgroundColor(drawerBackgroundColor())
         gateOverlayView?.setBackgroundColor(bg)
         WindowCompat.setDecorFitsSystemWindows(window, !showWallpaper)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = !showWallpaper
+            window.isNavigationBarContrastEnforced = !showWallpaper
+        }
         window.statusBarColor = if (showWallpaper) Color.TRANSPARENT else bg
         window.navigationBarColor = if (showWallpaper) Color.TRANSPARENT else bg
         wallpaperView.visibility = if (showWallpaper) View.VISIBLE else View.GONE
@@ -254,9 +299,12 @@ class HomeActivity : Activity() {
         clockView = TextClock(this).apply {
             format12Hour = "h:mm"
             format24Hour = "HH:mm"
-            textSize = 54f
+            textSize = 58f
             setTextColor(Ui.C.TEXT)
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+            fontFeatureSettings = "'tnum'"
+            letterSpacing = 0.025f
+            includeFontPadding = false
             setOnClickListener { openAlarms() }
         }
         dateView = TextClock(this).apply {
@@ -264,6 +312,7 @@ class HomeActivity : Activity() {
             format24Hour = "EEE, d MMM"
             textSize = 15f
             setTextColor(Ui.C.DIM)
+            letterSpacing = 0.025f
             setOnClickListener { openCalendar() }
         }
         glanceView = ui.mono("", 12f, Ui.C.FAINT).apply {
@@ -600,6 +649,7 @@ class HomeActivity : Activity() {
 
     private fun showDrawer() {
         cancelPendingAutoOpen()
+        homeView.visibility = View.INVISIBLE
         drawerOverlay.visibility = View.VISIBLE
         settingSearchText = true
         drawerSearch.setText("")
@@ -617,6 +667,7 @@ class HomeActivity : Activity() {
     private fun hideDrawer() {
         cancelPendingAutoOpen()
         drawerOverlay.visibility = View.GONE
+        homeView.visibility = View.VISIBLE
         drawerSearch.clearFocus()
         try {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
