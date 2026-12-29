@@ -161,6 +161,7 @@ class GuardrailAccessibilityService : AccessibilityService() {
      */
     private fun shouldGateNow(pkg: String, lockdownActive: Boolean): Boolean {
         if (ServicePolicy.isNonAppSystemWindow(pkg, defaultImePkg)) return false
+        if (pkg == CHROME_PACKAGE && Blocked.chromeRecoveryActive(prefs)) return false
         val restricted = Blocked.restrictedApps(prefs)
         if (!lockdownActive) return shouldGatePackage(pkg, restricted, false, recoveryPackages)
         if (pkg in recoveryPackages) return false
@@ -346,7 +347,11 @@ class GuardrailAccessibilityService : AccessibilityService() {
     private fun blockIncognito(pkg: String, marker: String) {
         val now = System.currentTimeMillis()
         if (now - lastIncognitoBlock < INCOGNITO_KICK_COOLDOWN_MS) return
+        // Let Chrome reopen so the user can close the Incognito tab or switch
+        // to a normal tab. HomeActivity uses the same short recovery window.
+        if (Blocked.chromeRecoveryActive(prefs, now)) return
         lastIncognitoBlock = now
+        Blocked.allowChromeRecovery(prefs, now + INCOGNITO_REOPEN_GRACE_MS)
         foregroundPackage = null
         limitHandler.removeCallbacks(limitCheck)
         dismissOverlay()
@@ -432,6 +437,7 @@ class GuardrailAccessibilityService : AccessibilityService() {
         private const val LIMIT_RECHECK_MS = 5_000L
         private const val BACKGROUND_REFRESH_INTERVAL_MS = 60_000L
         private const val INCOGNITO_KICK_COOLDOWN_MS = 2_500L
+        private const val INCOGNITO_REOPEN_GRACE_MS = 30_000L
         private const val SETTINGS_DEEP_SCAN_MS = 300L
         private const val CHROME_PACKAGE = "com.android.chrome"
         private val BROWSERS = setOf(CHROME_PACKAGE)

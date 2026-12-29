@@ -1,16 +1,22 @@
 package dev.fidelco.guardrail
 
+import android.accessibilityservice.AccessibilityService
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.WallpaperManager
+import android.app.admin.DevicePolicyManager
 import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -31,6 +37,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextClock
@@ -44,6 +51,7 @@ import dev.fidelco.guardrail.core.HomeEntry
 import dev.fidelco.guardrail.core.LauncherCatalog
 import dev.fidelco.guardrail.core.TextAlignMode
 import dev.fidelco.guardrail.core.UsageAggregator
+import dev.fidelco.guardrail.core.WallpaperPolicy
 import java.time.LocalTime
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -61,6 +69,10 @@ class HomeActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
 
     private lateinit var rootFrame: FrameLayout
+    private lateinit var wallpaperView: ImageView
+    private lateinit var wallpaperScrim: View
+    private var loadedWallpaperKey: String? = null
+    private var wallpaperLoadSeq = 0
     private lateinit var homeView: LinearLayout
     private lateinit var clockView: TextClock
     private lateinit var dateView: TextClock
@@ -159,17 +171,71 @@ class HomeActivity : Activity() {
     private fun bgColor(): Int = if (Blocked.oledBlack(prefs)) Color.BLACK else Ui.C.BG
 
     private fun applyTheme() {
-        val bg = bgColor()
+        val oled = Blocked.oledBlack(prefs)
+        val bg = if (oled) Color.BLACK else Ui.C.BG
+        val showWallpaper = !oled && Blocked.wallpaperEnabled(prefs)
         rootFrame.setBackgroundColor(bg)
-        homeView.setBackgroundColor(bg)
+        homeView.setBackgroundColor(if (showWallpaper) Color.TRANSPARENT else bg)
         drawerOverlay.setBackgroundColor(bg)
         gateOverlayView?.setBackgroundColor(bg)
         window.statusBarColor = bg
         window.navigationBarColor = bg
+        wallpaperView.visibility = if (showWallpaper) View.VISIBLE else View.GONE
+        wallpaperScrim.visibility = if (showWallpaper) View.VISIBLE else View.GONE
+        if (showWallpaper) {
+            val file = WallpaperPolicy.fileName(Blocked.wallpaperIndex(prefs))
+            val key = "$file:${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}"
+            if (loadedWallpaperKey == key) {
+                (wallpaperView.drawable as? BitmapDrawable)?.bitmap?.let { syncLockWallpaper(it, file) }
+            } else loadDailyWallpaper()
+        } else loadedWallpaperKey = null
+    }
+
+    /** Loads the bundled daily cappuccino image off the main thread; OLED wins. */
+    private fun loadDailyWallpaper() {
+        val file = WallpaperPolicy.fileName(Blocked.wallpaperIndex(prefs))
+        val key = "$file:${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}"
+        if (loadedWallpaperKey == key) return
+        loadedWallpaperKey = key
+        val seq = ++wallpaperLoadSeq
+        executor.execute {
+            val bitmap = try {
+                assets.open("wallpapers/$file").use { BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) {
+                android.util.Log.w("Guardrail", "wallpaper unavailable: $file", e)
+                null
+            }
+            if (bitmap != null) syncLockWallpaper(bitmap, file)
+            mainHandler.post {
+                if (isFinishing || isDestroyed || seq != wallpaperLoadSeq) {
+                    bitmap?.recycle()
+                    return@post
+                }
+                wallpaperView.setImageBitmap(bitmap)
+                wallpaperView.visibility = if (bitmap != null) View.VISIBLE else View.GONE
+                wallpaperScrim.visibility = if (bitmap != null) View.VISIBLE else View.GONE
+                if (bitmap == null) homeView.setBackgroundColor(bgColor())
+            }
+        }
     }
 
     private fun buildUi() {
         rootFrame = FrameLayout(this).apply { setBackgroundColor(bgColor()) }
+        wallpaperView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        rootFrame.addView(wallpaperView, matchParent())
+        wallpaperScrim = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xB30F1013.toInt(), 0x990F1013.toInt(), 0xCC0F1013.toInt())
+            )
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        rootFrame.addView(wallpaperScrim, matchParent())
 
         // --- Home surface ---
         homeView = LinearLayout(this).apply {
@@ -177,12 +243,6 @@ class HomeActivity : Activity() {
             setPadding(ui.dp(28), ui.dp(56), ui.dp(28), ui.dp(28))
             isClickable = true
             setOnTouchListener { _, ev -> gestureDetector.onTouchEvent(ev) }
-            setOnLongClickListener {
-                if (drawerOverlay.visibility != View.VISIBLE && gateOverlayView == null) {
-                    showHomeMenu()
-                    true
-                } else false
-            }
         }
 
         clockView = TextClock(this).apply {
@@ -431,6 +491,7 @@ class HomeActivity : Activity() {
         (clockView.parent as? LinearLayout)?.gravity = gravityH
         clockView.gravity = gravityH
         dateView.gravity = gravityH
+        dateView.visibility = if (Blocked.showDate(prefs)) View.VISIBLE else View.GONE
         glanceView.gravity = gravityH
         favoritesBox.gravity = Gravity.CENTER_VERTICAL or gravityH
 
@@ -519,7 +580,10 @@ class HomeActivity : Activity() {
             text = label
             textSize = sizeSp
             setTextColor(if (dimmed) Ui.C.FAINT else Ui.C.TEXT)
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            typeface = Typeface.create(
+                "sans-serif",
+                if (Blocked.boldFont(prefs)) Typeface.BOLD else Typeface.NORMAL
+            )
         })
         if (!meta.isNullOrBlank()) {
             addView(ui.mono(meta, 11.5f, if (dimmed) Ui.C.DANGER else Ui.C.FAINT).apply {
@@ -782,6 +846,8 @@ class HomeActivity : Activity() {
         val items = mutableListOf("Guardrail settings", "Appearance & gestures")
         if (!AppCatalog.isDefaultLauncher(this)) items.add("Set as default launcher")
         items.add(if (showHiddenInDrawer) "Hide hidden apps in drawer" else "Show hidden apps in drawer")
+        items.add("Next daily wallpaper")
+        if (Blocked.wallpaperOverride(prefs) != null) items.add("Resume daily wallpaper rotation")
         AlertDialog.Builder(this)
             .setTitle("Home")
             .setItems(items.toTypedArray()) { _, which ->
@@ -799,6 +865,20 @@ class HomeActivity : Activity() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
+                    "Next daily wallpaper" -> {
+                        val next = WallpaperPolicy.nextIndex(Blocked.wallpaperIndex(prefs))
+                        Blocked.setWallpaperEnabled(prefs, true)
+                        Blocked.setWallpaperOverride(prefs, next)
+                        loadedWallpaperKey = null
+                        applyTheme()
+                        Toast.makeText(this, "${WallpaperPolicy.label(next)} pinned", Toast.LENGTH_SHORT).show()
+                    }
+                    "Resume daily wallpaper rotation" -> {
+                        Blocked.setWallpaperOverride(prefs, null)
+                        loadedWallpaperKey = null
+                        applyTheme()
+                        Toast.makeText(this, "Daily wallpaper rotation resumed", Toast.LENGTH_SHORT).show()
+                    }
                     else -> Unit
                 }
             }
@@ -806,6 +886,10 @@ class HomeActivity : Activity() {
     }
 
     private fun launchWithGuard(pkg: String) {
+        if (pkg == "com.android.chrome" && Blocked.chromeRecoveryActive(prefs)) {
+            startAppNow(pkg)
+            return
+        }
         Blocked.checkClockTamper(prefs)
         val restricted = Blocked.restrictedApps(prefs)
         val recovery = AppCatalog.protectedPackages(this)
@@ -983,8 +1067,48 @@ class HomeActivity : Activity() {
         Toast.makeText(this, "Swipe down from status bar for notifications", Toast.LENGTH_SHORT).show()
     }
 
+    /** Pushes the same daily image to the system lock screen once per image. */
+    private fun syncLockWallpaper(bitmap: android.graphics.Bitmap, file: String) {
+        if (!Blocked.lockWallpaperEnabled(prefs) || !Blocked.shouldApplyLockWallpaper(prefs, file)) return
+        try {
+            val wm = getSystemService(Context.WALLPAPER_SERVICE) as? WallpaperManager ?: return
+            wm.setBitmap(bitmap, null, true, WallpaperManager.FLAG_LOCK)
+            Blocked.markLockWallpaperApplied(prefs, file)
+        } catch (e: Exception) {
+            android.util.Log.w("Guardrail", "lock wallpaper update unavailable", e)
+        }
+    }
+
+    /** Double-tap Home to sleep: Device Owner first, else Guardrail Accessibility. */
+    private fun lockScreen(): Boolean {
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+        if (dpm != null && dpm.isDeviceOwnerApp(packageName)) {
+            try {
+                dpm.lockNow()
+                return true
+            } catch (_: SecurityException) {
+                // Fall through to the accessibility action.
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val service = GuardrailAccessibilityService.instance
+            if (service != null) {
+                try {
+                    if (service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)) return true
+                } catch (_: Exception) {
+                    // Service may be tearing down; show the guidance toast below.
+                }
+            }
+        }
+        Toast.makeText(
+            this,
+            "Enable Guardrail Accessibility for double-tap to lock",
+            Toast.LENGTH_SHORT
+        ).show()
+        return false
+    }
+
     private fun openNotificationsViaAccessibility(): Boolean {
-        if (!FocusScheduler.gateActive(this)) return false
         val service = GuardrailAccessibilityService.instance ?: return false
         return try {
             service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
@@ -1032,6 +1156,17 @@ class HomeActivity : Activity() {
 
     private inner class HomeGestureListener : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (!Blocked.doubleTapLock(prefs)) return false
+            if (drawerOverlay.visibility == View.VISIBLE || gateOverlayView != null) return false
+            return lockScreen()
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            if (drawerOverlay.visibility == View.VISIBLE || gateOverlayView != null) return
+            showHomeMenu()
+        }
 
         override fun onFling(
             e1: MotionEvent?,

@@ -1,5 +1,7 @@
 # Guardrail
 
+<p align="left"><img src="docs/assets/guardrail-logo.png" alt="Guardrail" width="96" height="96"></p>
+
 Local-first focus-time controls for Linux desktops and Android phones. The Android
 app declares Android 8.0+ (API 26) support and is not tied to Realme, but it has
 not been verified across every Android version or device manufacturer. Accessibility,

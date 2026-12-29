@@ -5,10 +5,13 @@ import android.os.SystemClock
 import android.util.Log
 import dev.fidelco.guardrail.core.ClockTamperState
 import dev.fidelco.guardrail.core.EmergencyState
+import dev.fidelco.guardrail.core.FocusMode
+import dev.fidelco.guardrail.core.FocusModes
 import dev.fidelco.guardrail.core.FocusPolicyEngine
 import dev.fidelco.guardrail.core.TextAlignMode
 import dev.fidelco.guardrail.core.TextSizeMode
 import dev.fidelco.guardrail.core.TimeWindow
+import dev.fidelco.guardrail.core.WallpaperPolicy
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -37,6 +40,8 @@ object Blocked {
     const val KEY_DNS_DOMAINS = "dns_domains"
     const val KEY_DNS_FOLLOW_SCHEDULE = "dns_follow_schedule"
     const val KEY_DEFAULT_DELAY_SEC = "launcher_default_delay_sec"
+    private const val KEY_FOCUS_MODES = "focus_modes"
+    private const val KEY_ACTIVE_MODE = "focus_active_mode"
 
     private const val KEY_EMERG_DAY = "emerg_day"
     private const val KEY_EMERG_LEFT = "emerg_left"
@@ -55,6 +60,14 @@ object Blocked {
     private const val KEY_SWIPE_RIGHT = "launcher_swipe_right"
     private const val KEY_AUTO_OPEN_SEARCH = "launcher_auto_open"
     private const val KEY_SHOW_USAGE_HOME = "launcher_show_usage"
+    private const val KEY_WALLPAPER = "launcher_wallpaper"
+    private const val KEY_WALLPAPER_INDEX = "launcher_wallpaper_index"
+    private const val KEY_LOCK_WALLPAPER = "launcher_lock_wallpaper"
+    private const val KEY_LOCK_WALLPAPER_APPLIED = "launcher_lock_wallpaper_applied"
+    private const val KEY_CHROME_RECOVERY_UNTIL = "chrome_recovery_until"
+    private const val KEY_DOUBLE_TAP_LOCK = "launcher_double_tap_lock"
+    private const val KEY_BOLD_FONT = "launcher_bold_font"
+    private const val KEY_SHOW_DATE = "launcher_show_date"
     private const val KEY_DELAY_PREFIX = "delay_"
 
     val START_HOUR = FocusPolicyEngine.START_HOUR
@@ -119,6 +132,35 @@ object Blocked {
 
     fun setCustomWindows(pkg: String, prefs: SharedPreferences, windows: List<TimeWindow>) {
         prefs.edit().putString(keyWin(pkg), FocusPolicyEngine.serializeWindows(windows)).apply()
+    }
+
+    fun focusModes(prefs: SharedPreferences): List<FocusMode> =
+        FocusModes.parse(prefs.getString(KEY_FOCUS_MODES, null))
+
+    fun setFocusModes(prefs: SharedPreferences, modes: List<FocusMode>) {
+        prefs.edit().putString(KEY_FOCUS_MODES, FocusModes.serialize(modes)).apply()
+    }
+
+    fun activeFocusModeId(prefs: SharedPreferences): String? =
+        prefs.getString(KEY_ACTIVE_MODE, null)?.takeIf { it.isNotBlank() }
+
+    fun setActiveFocusModeId(prefs: SharedPreferences, id: String?) {
+        val editor = prefs.edit()
+        if (id.isNullOrBlank()) editor.remove(KEY_ACTIVE_MODE) else editor.putString(KEY_ACTIVE_MODE, id)
+        editor.apply()
+    }
+
+    fun applyFocusMode(prefs: SharedPreferences, mode: FocusMode) {
+        val restricted = restrictedApps(prefs)
+        // Newly chosen packages must be restricted so the policy engine evaluates them.
+        val expanded = restricted + mode.packages
+        if (expanded != restricted) setRestrictedApps(prefs, expanded)
+        val editor = prefs.edit()
+        FocusModes.windowsForMode(mode, expanded).forEach { (pkg, windows) ->
+            editor.putString(keyWin(pkg), FocusPolicyEngine.serializeWindows(windows))
+        }
+        editor.putString(KEY_ACTIVE_MODE, mode.id)
+        editor.commit()
     }
 
     fun describeWindow(pkg: String, prefs: SharedPreferences): String =
@@ -335,6 +377,77 @@ object Blocked {
 
     fun setShowUsageOnHome(prefs: SharedPreferences, enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SHOW_USAGE_HOME, enabled).apply()
+    }
+
+    /** Daily cappuccino wallpapers are on by default; OLED black takes precedence. */
+    fun wallpaperEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_WALLPAPER, true)
+
+    fun setWallpaperEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WALLPAPER, enabled).apply()
+    }
+
+    /** Null means follow the daily rotation; a non-null index pins one image. */
+    fun wallpaperOverride(prefs: SharedPreferences): Int? =
+        if (prefs.contains(KEY_WALLPAPER_INDEX)) {
+            prefs.getInt(KEY_WALLPAPER_INDEX, -1).takeIf { it in 0 until WallpaperPolicy.COUNT }
+        } else null
+
+    fun setWallpaperOverride(prefs: SharedPreferences, index: Int?) {
+        val editor = prefs.edit()
+        if (index == null) editor.remove(KEY_WALLPAPER_INDEX)
+        else editor.putInt(KEY_WALLPAPER_INDEX, index.coerceIn(0, WallpaperPolicy.COUNT - 1))
+        editor.apply()
+    }
+
+    fun wallpaperIndex(prefs: SharedPreferences, day: LocalDate = LocalDate.now()): Int =
+        WallpaperPolicy.effectiveIndex(wallpaperOverride(prefs), day)
+
+    /** Temporarily lets Chrome reopen after an Incognito kick so its tab can be closed. */
+    fun allowChromeRecovery(prefs: SharedPreferences, untilMs: Long) {
+        prefs.edit().putLong(KEY_CHROME_RECOVERY_UNTIL, untilMs).apply()
+    }
+
+    fun chromeRecoveryActive(prefs: SharedPreferences, nowMs: Long = System.currentTimeMillis()): Boolean =
+        prefs.getLong(KEY_CHROME_RECOVERY_UNTIL, 0L) > nowMs
+
+    fun lockWallpaperEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_LOCK_WALLPAPER, true)
+
+    fun setLockWallpaperEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        val editor = prefs.edit().putBoolean(KEY_LOCK_WALLPAPER, enabled)
+        if (enabled) editor.remove(KEY_LOCK_WALLPAPER_APPLIED)
+        editor.apply()
+    }
+
+    /** True when this image has not yet been pushed to the system lock screen. */
+    fun shouldApplyLockWallpaper(prefs: SharedPreferences, file: String): Boolean =
+        prefs.getString(KEY_LOCK_WALLPAPER_APPLIED, null) != file
+
+    fun markLockWallpaperApplied(prefs: SharedPreferences, file: String) {
+        prefs.edit().putString(KEY_LOCK_WALLPAPER_APPLIED, file).commit()
+    }
+
+    /** Olauncher-style double-tap Home to turn off the screen (default on). */
+    fun doubleTapLock(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_DOUBLE_TAP_LOCK, true)
+
+    fun setDoubleTapLock(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DOUBLE_TAP_LOCK, enabled).apply()
+    }
+
+    fun boldFont(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_BOLD_FONT, false)
+
+    fun setBoldFont(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BOLD_FONT, enabled).apply()
+    }
+
+    fun showDate(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_SHOW_DATE, true)
+
+    fun setShowDate(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_DATE, enabled).apply()
     }
 
     private fun keyWin(pkg: String) = "win_$pkg"

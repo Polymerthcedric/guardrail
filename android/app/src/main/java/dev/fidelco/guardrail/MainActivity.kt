@@ -37,11 +37,14 @@ import android.widget.SearchView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import dev.fidelco.guardrail.core.FocusMode
+import dev.fidelco.guardrail.core.FocusModes
 import dev.fidelco.guardrail.core.FocusPolicyEngine
 import dev.fidelco.guardrail.core.FocusPreset
 import dev.fidelco.guardrail.core.TextAlignMode
 import dev.fidelco.guardrail.core.TextSizeMode
 import dev.fidelco.guardrail.core.TimeWindow
+import dev.fidelco.guardrail.core.WallpaperPolicy
 import java.time.LocalTime
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -265,7 +268,7 @@ class MainActivity : Activity() {
         setupCard.addView(ui.hairline())
         setupCard.addView(navRow("03", "Optional device-owner lock", "Advanced hardening; uninstall lock & time lock") { hardMode() })
         setupCard.addView(ui.hairline())
-        setupCard.addView(navRow("04", "Quick presets", "Focus, deep work, family, wind-down") { showPresets() })
+        setupCard.addView(navRow("04", "Focus modes", "Built-in & custom schedules for chosen apps") { showFocusModes() })
         setupCard.addView(ui.hairline())
         setupCard.addView(navRow("05", "Focus preview", "Read-only preview (uses no emergency unlocks)") {
             startActivity(
@@ -687,10 +690,20 @@ class MainActivity : Activity() {
     // ---- dialogs ----
 
     private fun showAppearanceDialog() {
+        val pinnedWallpaper = Blocked.wallpaperOverride(prefs)
+        val wallpaperChoice = if (pinnedWallpaper == null) {
+            "Rotates daily (${WallpaperPolicy.label(Blocked.wallpaperIndex(prefs))})"
+        } else WallpaperPolicy.label(pinnedWallpaper)
         val options = arrayOf(
             "Text alignment: ${Blocked.textAlign(prefs).label}",
             "Text size: ${Blocked.textSize(prefs).label}",
-            "Pure OLED black: ${if (Blocked.oledBlack(prefs)) "On" else "Off"}",
+            "Pure OLED black (hides wallpaper): ${if (Blocked.oledBlack(prefs)) "On" else "Off"}",
+            "Daily cappuccino wallpapers: ${if (Blocked.wallpaperEnabled(prefs)) "On" else "Off"}",
+            "Rotate lock screen wallpaper too: ${if (Blocked.lockWallpaperEnabled(prefs)) "On" else "Off"}",
+            "Home wallpaper: $wallpaperChoice",
+            "Double-tap Home to lock: ${if (Blocked.doubleTapLock(prefs)) "On" else "Off"}",
+            "Bold app labels: ${if (Blocked.boldFont(prefs)) "On" else "Off"}",
+            "Show date on Home: ${if (Blocked.showDate(prefs)) "On" else "Off"}",
             "Show screen time on Home: ${if (Blocked.showUsageOnHome(prefs)) "On" else "Off"}",
             "Auto-open single search match: ${if (Blocked.autoOpenSearch(prefs)) "On" else "Off"}",
             "Default mindful pause: ${Blocked.defaultMindfulDelaySeconds(prefs)}s",
@@ -720,9 +733,26 @@ class MainActivity : Activity() {
                             }.show()
                     }
                     2 -> { Blocked.setOledBlack(prefs, !Blocked.oledBlack(prefs)); showAppearanceDialog() }
-                    3 -> { Blocked.setShowUsageOnHome(prefs, !Blocked.showUsageOnHome(prefs)); showAppearanceDialog() }
-                    4 -> { Blocked.setAutoOpenSearch(prefs, !Blocked.autoOpenSearch(prefs)); showAppearanceDialog() }
+                    3 -> { Blocked.setWallpaperEnabled(prefs, !Blocked.wallpaperEnabled(prefs)); showAppearanceDialog() }
+                    4 -> { Blocked.setLockWallpaperEnabled(prefs, !Blocked.lockWallpaperEnabled(prefs)); showAppearanceDialog() }
                     5 -> {
+                        val choices = listOf(null) + (0 until WallpaperPolicy.COUNT).toList()
+                        val labels = choices.map {
+                            if (it == null) "Follow daily rotation" else WallpaperPolicy.label(it)
+                        }
+                        AlertDialog.Builder(this)
+                            .setTitle("Home wallpaper")
+                            .setItems(labels.toTypedArray()) { _, i ->
+                                Blocked.setWallpaperOverride(prefs, choices[i])
+                                showAppearanceDialog()
+                            }.show()
+                    }
+                    6 -> { Blocked.setDoubleTapLock(prefs, !Blocked.doubleTapLock(prefs)); showAppearanceDialog() }
+                    7 -> { Blocked.setBoldFont(prefs, !Blocked.boldFont(prefs)); showAppearanceDialog() }
+                    8 -> { Blocked.setShowDate(prefs, !Blocked.showDate(prefs)); showAppearanceDialog() }
+                    9 -> { Blocked.setShowUsageOnHome(prefs, !Blocked.showUsageOnHome(prefs)); showAppearanceDialog() }
+                    10 -> { Blocked.setAutoOpenSearch(prefs, !Blocked.autoOpenSearch(prefs)); showAppearanceDialog() }
+                    11 -> {
                         val choices = listOf(0, 5, 10, 15, 30)
                         AlertDialog.Builder(this)
                             .setTitle("Default mindful pause before launching apps")
@@ -731,8 +761,8 @@ class MainActivity : Activity() {
                                 showAppearanceDialog()
                             }.show()
                     }
-                    6 -> pickSwipeApp("Swipe left app") { Blocked.setSwipeLeftApp(prefs, it); showAppearanceDialog() }
-                    7 -> pickSwipeApp("Swipe right app") { Blocked.setSwipeRightApp(prefs, it); showAppearanceDialog() }
+                    12 -> pickSwipeApp("Swipe left app") { Blocked.setSwipeLeftApp(prefs, it); showAppearanceDialog() }
+                    13 -> pickSwipeApp("Swipe right app") { Blocked.setSwipeRightApp(prefs, it); showAppearanceDialog() }
                 }
             }
             .setPositiveButton("Done", null)
@@ -779,12 +809,11 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun showPresets() {
-        val presets = FocusPreset.entries
-        AlertDialog.Builder(this)
-            .setTitle("Presets")
-            .setItems(presets.map { "${it.title} \u2014 ${it.subtitle}" }.toTypedArray()) { _, which ->
-                val preset = presets[which]
+    private fun showFocusModes() {
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        FocusPreset.entries.forEach { preset ->
+            actions += "${preset.title} \u2014 ${preset.subtitle}" to {
+                Blocked.setActiveFocusModeId(prefs, null)
                 Blocked.restrictedApps(prefs).forEach { pkg ->
                     Blocked.setCustomWindows(pkg, prefs, preset.windows)
                     if (preset.clearsLimits) Blocked.setLimitMinutes(pkg, prefs, 0)
@@ -792,6 +821,104 @@ class MainActivity : Activity() {
                 FocusScheduler.schedule(this)
                 Toast.makeText(this, "${preset.title} applied", Toast.LENGTH_SHORT).show()
                 refresh()
+            }
+        }
+        val custom = Blocked.focusModes(prefs)
+        val activeId = Blocked.activeFocusModeId(prefs)
+        custom.forEach { mode ->
+            val mark = if (mode.id == activeId) " \u25cf" else ""
+            actions += "${FocusModes.describe(mode)}$mark" to {
+                applyFocusMode(mode)
+            }
+        }
+        actions += "Create custom focus mode\u2026" to { createFocusMode() }
+        if (custom.isNotEmpty()) actions += "Delete custom focus mode\u2026" to { deleteFocusMode() }
+        AlertDialog.Builder(this)
+            .setTitle("Focus modes")
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun applyFocusMode(mode: FocusMode) {
+        Blocked.applyFocusMode(prefs, mode)
+        FocusScheduler.schedule(this)
+        Toast.makeText(this, "${mode.name} active", Toast.LENGTH_SHORT).show()
+        refresh()
+    }
+
+    private fun deleteFocusMode() {
+        val modes = Blocked.focusModes(prefs)
+        if (modes.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle("Delete custom mode")
+            .setItems(modes.map { mode -> FocusModes.describe(mode) }.toTypedArray()) { _, which ->
+                val removed = modes[which]
+                Blocked.setFocusModes(prefs, modes.filterNot { it.id == removed.id })
+                if (Blocked.activeFocusModeId(prefs) == removed.id) Blocked.setActiveFocusModeId(prefs, null)
+                Toast.makeText(this, "${removed.name} deleted", Toast.LENGTH_SHORT).show()
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun createFocusMode() {
+        val input = EditText(this).apply {
+            hint = "Mode name (e.g. Study block)"
+            isSingleLine = true
+            setTextColor(Ui.C.TEXT)
+            setHintTextColor(Ui.C.FAINT)
+            setPadding(ui.dp(18), ui.dp(12), ui.dp(18), ui.dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("New focus mode")
+            .setView(input)
+            .setPositiveButton("Set hours") { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty().take(40)
+                if (name.isEmpty()) {
+                    Toast.makeText(this, "Give the mode a name", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                TimePickerDialog(this, { _, sh, sm ->
+                    val start = sh * 60 + sm
+                    TimePickerDialog(this, { _, eh, em ->
+                        val end = eh * 60 + em
+                        if (end == start) {
+                            Toast.makeText(this, "Start and end times must differ", Toast.LENGTH_SHORT).show()
+                            return@TimePickerDialog
+                        }
+                        pickModeApps(name, start, end)
+                    }, 17, 0, true).show()
+                }, 9, 0, true).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pickModeApps(name: String, start: Int, end: Int) {
+        val apps = AppCatalog.launchableApps(this)
+        if (apps.isEmpty()) {
+            Toast.makeText(this, "No launchable apps were found", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val restricted = Blocked.restrictedApps(prefs)
+        val checked = BooleanArray(apps.size) { apps[it].packageName in restricted }
+        AlertDialog.Builder(this)
+            .setTitle("Apps blocked in $name")
+            .setMultiChoiceItems(
+                apps.map { it.label }.toTypedArray(), checked
+            ) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("Save & apply") { _, _ ->
+                val chosen = apps.filterIndexed { i, _ -> checked[i] }.map { it.packageName }.toSet()
+                if (chosen.isEmpty()) {
+                    Toast.makeText(this, "Select at least one app", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val existing = Blocked.focusModes(prefs)
+                val mode = FocusMode("custom_${System.currentTimeMillis()}", name, start, end, chosen)
+                Blocked.setFocusModes(prefs, (existing + mode).takeLast(12))
+                applyFocusMode(mode)
             }
             .setNegativeButton("Cancel", null)
             .show()
