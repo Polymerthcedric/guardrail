@@ -366,7 +366,7 @@ object Blocked {
     }
 
     fun autoOpenSearch(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(KEY_AUTO_OPEN_SEARCH, false)
+        prefs.getBoolean(KEY_AUTO_OPEN_SEARCH, true)
 
     fun setAutoOpenSearch(prefs: SharedPreferences, enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_OPEN_SEARCH, enabled).apply()

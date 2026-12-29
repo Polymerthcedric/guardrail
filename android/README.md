@@ -11,7 +11,7 @@ subscriptions.
 
 | Tier | Setup | What works |
 |---|---|---|
-| **0 · Launcher** | Set Guardrail as default Home | Text-only home with daily rotating Cappuccino wallpapers (or OLED black), folders, rename/hide, text size/alignment/bold font, show/hide date, inline usage badges, double-tap Home to lock (with Accessibility or Device Owner), swipe gestures, searchable drawer (Enter/Go opens top match; optional debounced auto-open, off by default), pre-launch mindful delay & schedule/limit blocking from Home/Drawer — **no Accessibility required** |
+| **0 · Launcher** | Set Guardrail as default Home | Text-only home with daily rotating Cappuccino wallpapers (or OLED black), folders, rename/hide, text size/alignment/bold font, show/hide date, inline usage badges, double-tap Home to lock (with Accessibility or Device Owner), swipe gestures, searchable drawer (Enter/Go opens the top match; a unique search result auto-opens after a short pause), pre-launch mindful delay & schedule/limit blocking from Home/Drawer — **no Accessibility required** |
 | **1 · Usage Access** | Optional Usage Access grant | Accurate daily limits, remaining-budget badges & screen time summary on Home |
 | **2 · DNS VPN** | Optional VPN consent + Quick Settings tile | Split-tunnel local DNS blocker with editable domain list and **Always-on** vs **Follow focus schedule** mode |
 | **3 · Hard Guard** | Optional Accessibility Service | Closes Recents/notifications/Play Store bypasses, mid-session cutoffs, browser Incognito guard, and scoped App Info self-protection |

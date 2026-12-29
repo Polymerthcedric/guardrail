@@ -170,16 +170,26 @@ class HomeActivity : Activity() {
 
     private fun bgColor(): Int = if (Blocked.oledBlack(prefs)) Color.BLACK else Ui.C.BG
 
+    private fun drawerBackgroundColor(): Int =
+        if (Blocked.oledBlack(prefs) || !Blocked.wallpaperEnabled(prefs)) bgColor()
+        else Color.argb(0x78, 15, 16, 19)
+
     private fun applyTheme() {
         val oled = Blocked.oledBlack(prefs)
         val bg = if (oled) Color.BLACK else Ui.C.BG
         val showWallpaper = !oled && Blocked.wallpaperEnabled(prefs)
         rootFrame.setBackgroundColor(bg)
         homeView.setBackgroundColor(if (showWallpaper) Color.TRANSPARENT else bg)
-        drawerOverlay.setBackgroundColor(bg)
+        drawerOverlay.setBackgroundColor(drawerBackgroundColor())
         gateOverlayView?.setBackgroundColor(bg)
-        window.statusBarColor = bg
-        window.navigationBarColor = bg
+        val wallpaperSystemUi = if (showWallpaper) {
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        } else 0
+        window.decorView.systemUiVisibility = wallpaperSystemUi
+        window.statusBarColor = if (showWallpaper) Color.TRANSPARENT else bg
+        window.navigationBarColor = if (showWallpaper) Color.TRANSPARENT else bg
         wallpaperView.visibility = if (showWallpaper) View.VISIBLE else View.GONE
         wallpaperScrim.visibility = if (showWallpaper) View.VISIBLE else View.GONE
         if (showWallpaper) {
@@ -308,7 +318,7 @@ class HomeActivity : Activity() {
         // --- App drawer overlay ---
         drawerOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bgColor())
+            setBackgroundColor(drawerBackgroundColor())
             setPadding(ui.dp(24), ui.dp(44), ui.dp(24), ui.dp(20))
             visibility = View.GONE
             isClickable = true
@@ -1197,6 +1207,6 @@ class HomeActivity : Activity() {
 
     companion object {
         private const val REQ_ROLE_HOME = 1001
-        private const val AUTO_OPEN_DEBOUNCE_MS = 300L
+        private const val AUTO_OPEN_DEBOUNCE_MS = 600L
     }
 }
