@@ -1,6 +1,7 @@
 package dev.fidelco.guardrail.core
 
 import java.time.LocalDate
+import java.util.Locale
 
 /**
  * Deterministic daily rotation for the bundled "Cappuccino" wallpaper set.
@@ -19,11 +20,11 @@ object WallpaperPolicy {
         Math.floorMod(day.toEpochDay(), COUNT)
 
     fun fileName(index: Int): String =
-        String.format("%s%02d.webp", PREFIX, Math.floorMod(index, COUNT) + 1)
+        String.format(Locale.ROOT, "%s%02d.webp", PREFIX, Math.floorMod(index, COUNT) + 1)
 
     /** Label shown in settings, 1-based to match the bundled file names. */
     fun label(index: Int): String =
-        "Cappuccino ${String.format("%02d", Math.floorMod(index, COUNT) + 1)}"
+        "Cappuccino ${String.format(Locale.ROOT, "%02d", Math.floorMod(index, COUNT) + 1)}"
 
     fun allFiles(): List<String> = (0 until COUNT).map(::fileName)
 
