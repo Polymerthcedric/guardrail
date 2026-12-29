@@ -43,6 +43,7 @@ import android.widget.ScrollView
 import android.widget.TextClock
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.WindowCompat
 import dev.fidelco.guardrail.core.AccessDecision
 import dev.fidelco.guardrail.core.BlockReason
 import dev.fidelco.guardrail.core.CatalogApp
@@ -182,12 +183,7 @@ class HomeActivity : Activity() {
         homeView.setBackgroundColor(if (showWallpaper) Color.TRANSPARENT else bg)
         drawerOverlay.setBackgroundColor(drawerBackgroundColor())
         gateOverlayView?.setBackgroundColor(bg)
-        val wallpaperSystemUi = if (showWallpaper) {
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-        } else 0
-        window.decorView.systemUiVisibility = wallpaperSystemUi
+        WindowCompat.setDecorFitsSystemWindows(window, !showWallpaper)
         window.statusBarColor = if (showWallpaper) Color.TRANSPARENT else bg
         window.navigationBarColor = if (showWallpaper) Color.TRANSPARENT else bg
         wallpaperView.visibility = if (showWallpaper) View.VISIBLE else View.GONE
