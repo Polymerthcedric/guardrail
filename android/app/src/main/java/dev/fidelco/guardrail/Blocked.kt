@@ -155,12 +155,19 @@ object Blocked {
     /** Restore the per-app schedules and restricted set from before custom modes were applied. */
     fun restoreFocusModeBaseline(prefs: SharedPreferences) {
         val baseline = FocusModes.parseBaseline(prefs.getString(KEY_FOCUS_MODE_BASELINE, null))
+        val activeId = activeFocusModeId(prefs)
+        val legacyCustomModeActive = baseline == null && activeId != null &&
+            focusModes(prefs).any { it.id == activeId }
         val editor = prefs.edit().remove(KEY_FOCUS_MODE_BASELINE).remove(KEY_ACTIVE_MODE)
         if (baseline != null) {
             editor.putStringSet(KEY_RESTRICTED_APPS, baseline.restrictedPackages.toMutableSet())
             baseline.rawWindows.forEach { (pkg, raw) ->
                 val key = keyWin(pkg)
                 if (raw == null) editor.remove(key) else editor.putString(key, raw)
+            }
+        } else if (legacyCustomModeActive) {
+            restrictedApps(prefs).forEach { pkg ->
+                editor.putString(keyWin(pkg), FocusPolicyEngine.WIN_DEFAULT)
             }
         }
         editor.apply()
