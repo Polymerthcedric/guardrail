@@ -242,7 +242,7 @@ class HomeActivity : Activity() {
         } else loadedWallpaperKey = null
     }
 
-    /** Loads the bundled daily cappuccino image off the main thread; OLED wins. */
+    /** Loads the bundled daily sin image off the main thread; OLED wins. */
     private fun loadDailyWallpaper() {
         val file = WallpaperPolicy.fileName(Blocked.wallpaperIndex(prefs))
         val key = "$file:${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}"

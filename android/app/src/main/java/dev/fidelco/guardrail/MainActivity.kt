@@ -698,7 +698,7 @@ class MainActivity : Activity() {
             "Text alignment: ${Blocked.textAlign(prefs).label}",
             "Text size: ${Blocked.textSize(prefs).label}",
             "Pure OLED black (hides wallpaper): ${if (Blocked.oledBlack(prefs)) "On" else "Off"}",
-            "Daily cappuccino wallpapers: ${if (Blocked.wallpaperEnabled(prefs)) "On" else "Off"}",
+            "Daily sin wallpapers: ${if (Blocked.wallpaperEnabled(prefs)) "On" else "Off"}",
             "Rotate lock screen wallpaper too: ${if (Blocked.lockWallpaperEnabled(prefs)) "On" else "Off"}",
             "Home wallpaper: $wallpaperChoice",
             "Double-tap Home to lock: ${if (Blocked.doubleTapLock(prefs)) "On" else "Off"}",

@@ -4,27 +4,28 @@ import java.time.LocalDate
 import java.util.Locale
 
 /**
- * Deterministic daily rotation for the bundled "Cappuccino" wallpaper set.
+ * Weekday mapping for the bundled Seven Deadly Sins wallpaper set.
  *
  * No network, no wallpaper permission, and no background work: the image for a
- * given day is a pure function of the calendar date, so midnight rollover is
- * picked up the next time Home is shown and every device agrees on the sequence.
+ * given day is a pure function of the calendar date, so the image changes at
+ * the next Home open after midnight and stays tied to the same weekday.
  */
 object WallpaperPolicy {
 
     const val COUNT = 7
-    const val PREFIX = "cappuccino_"
+    const val PREFIX = "sin_"
+    private val labels = listOf("Pride", "Envy", "Wrath", "Sloth", "Greed", "Gluttony", "Lust")
 
-    /** Zero-based wallpaper index for a calendar day, stable across restarts. */
+    /** Monday is Pride, followed by the remaining sins through Sunday. */
     fun indexForDay(day: LocalDate = LocalDate.now()): Int =
-        Math.floorMod(day.toEpochDay(), COUNT)
+        day.dayOfWeek.value - 1
 
     fun fileName(index: Int): String =
         String.format(Locale.ROOT, "%s%02d.webp", PREFIX, Math.floorMod(index, COUNT) + 1)
 
     /** Label shown in settings, 1-based to match the bundled file names. */
     fun label(index: Int): String =
-        "Cappuccino ${String.format(Locale.ROOT, "%02d", Math.floorMod(index, COUNT) + 1)}"
+        labels[Math.floorMod(index, COUNT)]
 
     fun allFiles(): List<String> = (0 until COUNT).map(::fileName)
 

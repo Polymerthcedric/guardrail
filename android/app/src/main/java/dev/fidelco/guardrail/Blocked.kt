@@ -419,7 +419,7 @@ object Blocked {
         prefs.edit().putBoolean(KEY_SHOW_USAGE_HOME, enabled).apply()
     }
 
-    /** Daily cappuccino wallpapers are on by default; OLED black takes precedence. */
+    /** Daily sin wallpapers are on by default; OLED black takes precedence. */
     fun wallpaperEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_WALLPAPER, true)
 
